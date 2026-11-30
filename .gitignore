@@ -1,0 +1,45 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Production builds
+client/dist/
+
+# Environment files
+server/.env
+.env
+.env.*
+!.env.example
+server/.env.*
+!server/.env.example
+
+# Database
+server/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Uploads
+server/uploads/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Testing
+coverage/
+*.tsbuildinfo
+
+# Misc
+*.tgz
