@@ -186,16 +186,26 @@ To execute tests:
 
 ## Deployment Instructions
 
-### Production Build
+### Vercel frontend with a persistent API host
+
+The Vercel project deploys the React client from the `client` directory. Keep the Express API, SQLite database and uploads on a separate host with persistent storage. Vercel can run Express as a Function, but it does not provide durable local files for the database and uploads.
+
+1. Create a Vercel project from this repository and set the project root directory to `client`.
+2. Set the Vercel environment variable `VITE_API_BASE_URL` to the deployed API URL ending in `/api` (for example, `https://YOUR_API_HOST/api`). The client falls back to `/api` for local development.
+3. Set the API host's `CORS_ORIGIN` to the exact Vercel production origin. Keep `JWT_SECRET` private and use a persistent path for `DATABASE_PATH` and `UPLOAD_DIR`.
+4. Deploy the Vercel project. `client/vercel.json` routes client-side paths back to the SPA entry point.
+5. Provision the first administrator on the API host with `npm run seed-admin --prefix server`, using explicit administrator environment values. Never place credentials or a local database in the repository.
+
+The Vercel client and API must both use HTTPS in deployment. Payment completion is unavailable until a real provider integration is implemented.
+
+### Other production builds
 
 ```bash
 # Build frontend
 cd client
 npm run build
 
-# The built files will be in client/dist/
-# Configure your web server to serve these files
-# and proxy /api requests to the Node.js backend
+# Deploy client/dist as static files; the API is hosted separately.
 ```
 
 ### Environment Checklist
