@@ -1,0 +1,13 @@
+.git
+.agents
+.aws
+.codex
+**/.env*
+**/node_modules
+**/dist
+**/*.db*
+**/*.sqlite*
+**/data
+**/uploads
+*.xlsx
+*.tgz

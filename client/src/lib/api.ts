@@ -36,4 +36,21 @@ api.interceptors.response.use(
   }
 );
 
+export const maxUploadMiB = import.meta.env.VITE_MAX_UPLOAD_MIB === '4' ? 4 : 10;
+
+export async function downloadAttachment(path: string, fallbackFilename: string): Promise<void> {
+  const response = await api.get<Blob>(path, { responseType: 'blob' });
+  const disposition = response.headers['content-disposition'] || '';
+  const utf8Filename = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+  const filename = utf8Filename
+    ? decodeURIComponent(utf8Filename)
+    : /filename="([^"]+)"/.exec(disposition)?.[1] || fallbackFilename;
+  const url = URL.createObjectURL(response.data);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export default api;

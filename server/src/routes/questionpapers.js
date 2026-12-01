@@ -1,14 +1,12 @@
 const express = require('express');
 const multer = require('multer');
 const path = require('path');
-const fs = require('fs');
 const db = require('../db');
+const { MAX_FILE_SIZE, fileKey, saveFile, loadFile, sendFile } = require('../files');
 const { authenticateToken } = require('../middleware/auth');
 
 const router = express.Router();
 
-const UPLOAD_DIR = path.join(process.env.UPLOAD_DIR || 'uploads', 'questionpapers');
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 const ALLOWED_EXTENSIONS = new Set(['.pdf', '.doc', '.docx']);
 const ALLOWED_MIMETYPES = new Set([
   'application/pdf',
@@ -16,24 +14,6 @@ const ALLOWED_MIMETYPES = new Set([
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 ]);
 const VALID_STATUSES = new Set(['submitted', 'under_review', 'approved', 'rejected']);
-
-// Ensure upload directory exists
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-
-// Configure multer storage, fileFilter, and limits
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-    cb(null, UPLOAD_DIR);
-  },
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    const safeBaseName = path
-      .basename(file.originalname, ext)
-      .replace(/[^a-zA-Z0-9_-]/g, '_');
-    cb(null, `${Date.now()}-${safeBaseName}${ext}`);
-  },
-});
 
 const fileFilter = (req, file, cb) => {
   const ext = path.extname(file.originalname).toLowerCase();
@@ -44,7 +24,7 @@ const fileFilter = (req, file, cb) => {
 };
 
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   fileFilter,
   limits: { fileSize: MAX_FILE_SIZE },
 });
@@ -68,8 +48,8 @@ const BASE_QUESTION_PAPER_SELECT = `
   LEFT JOIN users r ON qp.reviewed_by = r.id
 `;
 
-function getQuestionPaperById(id) {
-  return db.prepare(`${BASE_QUESTION_PAPER_SELECT} WHERE qp.id = ?`).get(id);
+async function getQuestionPaperById(id) {
+  return await db.prepare(`${BASE_QUESTION_PAPER_SELECT} WHERE qp.id = ?`).get(id);
 }
 
 function parsePositiveInt(value) {
@@ -83,23 +63,11 @@ function parsePositiveInt(value) {
   return null;
 }
 
-function cleanupUploadedFile(file) {
-  if (file && file.path) {
-    try {
-      if (fs.existsSync(file.path)) {
-        fs.unlinkSync(file.path);
-      }
-    } catch (err) {
-      console.error('Failed to clean up uploaded file:', err);
-    }
-  }
-}
-
 function handleMulterUpload(req, res, next) {
   upload.single('question_paper')(req, res, (err) => {
     if (err instanceof multer.MulterError) {
       if (err.code === 'LIMIT_FILE_SIZE') {
-        return res.status(400).json({ error: 'File size exceeds the 10MB limit.' });
+        return res.status(400).json({ error: `File exceeds the ${MAX_FILE_SIZE / 1024 ** 2} MB limit.` });
       }
       return res.status(400).json({ error: err.message });
     }
@@ -117,10 +85,9 @@ router.use(authenticateToken);
  * POST /upload
  * Faculty uploads a question paper for an assigned course and examination.
  */
-router.post('/upload', handleMulterUpload, (req, res) => {
+router.post('/upload', handleMulterUpload, async (req, res) => {
   try {
     if (req.user.role !== 'faculty') {
-      cleanupUploadedFile(req.file);
       return res.status(403).json({ error: 'Only faculty members can upload question papers.' });
     }
 
@@ -133,46 +100,42 @@ router.post('/upload', handleMulterUpload, (req, res) => {
     const examinationId = parsePositiveInt(body.examination_id);
 
     if (!courseId || !examinationId) {
-      cleanupUploadedFile(req.file);
       return res.status(400).json({ error: 'Valid course_id and examination_id are required.' });
     }
 
     // 1. Verify faculty is assigned to this course (check course_faculty table)
-    const courseAssignment = db
+    const courseAssignment = await db
       .prepare('SELECT id FROM course_faculty WHERE course_id = ? AND faculty_id = ?')
       .get(courseId, req.user.id);
 
     if (!courseAssignment) {
-      cleanupUploadedFile(req.file);
       return res.status(403).json({ error: 'You are not assigned to this course.' });
     }
 
     // 2. Verify examination exists
-    const examination = db
+    const examination = await db
       .prepare('SELECT id, name FROM examinations WHERE id = ? AND is_active = 1')
       .get(examinationId);
 
     if (!examination) {
-      cleanupUploadedFile(req.file);
       return res.status(404).json({ error: 'Examination not found.' });
     }
 
     // 3. Check no paper already submitted for this course+exam by this faculty
-    const existingPaper = db
+    const existingPaper = await db
       .prepare(
         'SELECT id FROM question_papers WHERE course_id = ? AND examination_id = ? AND faculty_id = ?'
       )
       .get(courseId, examinationId, req.user.id);
 
     if (existingPaper) {
-      cleanupUploadedFile(req.file);
       return res.status(409).json({
         error: 'A question paper has already been submitted for this course and examination.',
       });
     }
 
-    const course = db.prepare('SELECT id, code, name FROM courses WHERE id = ?').get(courseId);
-    const faculty = db
+    const course = await db.prepare('SELECT id, code, name FROM courses WHERE id = ?').get(courseId);
+    const faculty = await db
       .prepare('SELECT first_name, last_name FROM users WHERE id = ?')
       .get(req.user.id);
     const facultyName = faculty
@@ -180,26 +143,28 @@ router.post('/upload', handleMulterUpload, (req, res) => {
       : 'Faculty member';
 
     // 5. Create question_papers record with status='submitted' & 6. Notify admins
-    const createPaperAndNotify = db.transaction(() => {
-      const insertResult = db
+    const storageKey = fileKey('questionpapers');
+    const createPaperAndNotify = db.transaction(async () => {
+      await saveFile(storageKey, req.file.buffer, req.file.mimetype, req.file.originalname);
+      const insertResult = await db
         .prepare(
           `INSERT INTO question_papers (
             course_id, examination_id, faculty_id, file_path, file_name, file_size, file_type, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'submitted')`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'submitted') RETURNING id`
         )
         .run(
           courseId,
           examinationId,
           req.user.id,
-          req.file.path,
+          storageKey,
           req.file.originalname,
           req.file.size,
           req.file.mimetype
         );
 
-      const paperId = insertResult.lastInsertRowid;
+      const paperId = insertResult.insertedId;
 
-      const admins = db
+      const admins = await db
         .prepare("SELECT id FROM users WHERE role = 'admin' AND is_active = 1")
         .all();
 
@@ -212,7 +177,7 @@ router.post('/upload', handleMulterUpload, (req, res) => {
       const message = `${facultyName} submitted a question paper for ${courseLabel} (${examination.name}).`;
 
       for (const admin of admins) {
-        insertNotification.run(
+        await insertNotification.run(
           admin.id,
           'New Question Paper Submitted',
           message,
@@ -223,15 +188,14 @@ router.post('/upload', handleMulterUpload, (req, res) => {
       return paperId;
     });
 
-    const paperId = createPaperAndNotify();
-    const questionPaper = getQuestionPaperById(paperId);
+    const paperId = await createPaperAndNotify();
+    const questionPaper = await getQuestionPaperById(paperId);
 
     return res.status(201).json({
       message: 'Question paper uploaded successfully.',
       question_paper: questionPaper,
     });
   } catch (err) {
-    cleanupUploadedFile(req.file);
     console.error('Error uploading question paper:', err);
     return res.status(500).json({ error: 'Failed to upload question paper.' });
   }
@@ -244,7 +208,7 @@ router.post('/upload', handleMulterUpload, (req, res) => {
  * Admin sees all.
  * Supports filters: ?examination_id, ?course_id, ?status
  */
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     if (req.user.role !== 'admin' && req.user.role !== 'faculty') {
       return res.status(403).json({ error: 'Access denied.' });
@@ -288,7 +252,7 @@ router.get('/', (req, res) => {
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const query = `${BASE_QUESTION_PAPER_SELECT} ${whereClause} ORDER BY qp.submission_date DESC, qp.id DESC`;
 
-    const questionPapers = db.prepare(query).all(...params);
+    const questionPapers = await db.prepare(query).all(...params);
 
     return res.json({
       question_papers: questionPapers,
@@ -305,7 +269,7 @@ router.get('/', (req, res) => {
  * Admin: list papers pending review.
  * Faculty: list papers assigned to them for review.
  */
-router.get('/scrutiny/pending', (req, res) => {
+router.get('/scrutiny/pending', async (req, res) => {
   try {
     if (req.user.role !== 'admin' && req.user.role !== 'faculty') {
       return res.status(403).json({ error: 'Access denied.' });
@@ -325,7 +289,7 @@ router.get('/scrutiny/pending', (req, res) => {
       params = [req.user.id];
     }
 
-    const questionPapers = db.prepare(query).all(...params);
+    const questionPapers = await db.prepare(query).all(...params);
 
     return res.json({
       question_papers: questionPapers,
@@ -342,14 +306,14 @@ router.get('/scrutiny/pending', (req, res) => {
  * Get question paper details.
  * Accessible by uploader faculty, assigned scrutiny faculty, or admin.
  */
-router.get('/:id', (req, res) => {
+router.get('/:id', async (req, res) => {
   try {
     const paperId = parsePositiveInt(req.params.id);
     if (!paperId) {
       return res.status(400).json({ error: 'Invalid question paper ID.' });
     }
 
-    const questionPaper = getQuestionPaperById(paperId);
+    const questionPaper = await getQuestionPaperById(paperId);
     if (!questionPaper) {
       return res.status(404).json({ error: 'Question paper not found.' });
     }
@@ -374,14 +338,14 @@ router.get('/:id', (req, res) => {
  * Download question paper file.
  * Only accessible by: uploader faculty, assigned scrutiny faculty, admin.
  */
-router.get('/:id/download', (req, res) => {
+router.get('/:id/download', async (req, res) => {
   try {
     const paperId = parsePositiveInt(req.params.id);
     if (!paperId) {
       return res.status(400).json({ error: 'Invalid question paper ID.' });
     }
 
-    const questionPaper = db
+    const questionPaper = await db
       .prepare('SELECT id, faculty_id, reviewed_by, file_path, file_name FROM question_papers WHERE id = ?')
       .get(paperId);
 
@@ -397,17 +361,9 @@ router.get('/:id/download', (req, res) => {
       return res.status(403).json({ error: 'Access denied.' });
     }
 
-    const resolvedPath = path.resolve(questionPaper.file_path);
-    if (!fs.existsSync(resolvedPath)) {
-      return res.status(404).json({ error: 'Question paper file not found on server.' });
-    }
-
-    return res.download(resolvedPath, questionPaper.file_name, (err) => {
-      if (err && !res.headersSent) {
-        console.error('Error downloading question paper:', err);
-        res.status(500).json({ error: 'Failed to download question paper.' });
-      }
-    });
+    const file = await loadFile(questionPaper.file_path);
+    if (!file) return res.status(404).json({ error: 'Question paper file not found.' });
+    return sendFile(res, file);
   } catch (err) {
     console.error('Error downloading question paper:', err);
     return res.status(500).json({ error: 'Failed to download question paper.' });
@@ -419,7 +375,7 @@ router.get('/:id/download', (req, res) => {
  * Admin assigns a question paper to a faculty reviewer for scrutiny.
  * Body: reviewer_faculty_id. Updates status to 'under_review'.
  */
-router.put('/:id/assign-scrutiny', (req, res) => {
+router.put('/:id/assign-scrutiny', async (req, res) => {
   try {
     if (req.user.role !== 'admin') {
       return res.status(403).json({ error: 'Only admins can assign question papers for scrutiny.' });
@@ -436,7 +392,7 @@ router.put('/:id/assign-scrutiny', (req, res) => {
       return res.status(400).json({ error: 'Valid reviewer_faculty_id is required.' });
     }
 
-    const questionPaper = getQuestionPaperById(paperId);
+    const questionPaper = await getQuestionPaperById(paperId);
     if (!questionPaper) {
       return res.status(404).json({ error: 'Question paper not found.' });
     }
@@ -445,7 +401,7 @@ router.put('/:id/assign-scrutiny', (req, res) => {
       return res.status(400).json({ error: 'Cannot assign scrutiny for an already approved question paper.' });
     }
 
-    const reviewer = db
+    const reviewer = await db
       .prepare('SELECT id, first_name, last_name, role, is_active FROM users WHERE id = ?')
       .get(reviewerFacultyId);
 
@@ -457,16 +413,16 @@ router.put('/:id/assign-scrutiny', (req, res) => {
       return res.status(400).json({ error: 'Cannot assign the uploading faculty as the scrutiny reviewer.' });
     }
 
-    const assignAndNotify = db.transaction(() => {
-      db.prepare(
+    const assignAndNotify = db.transaction(async () => {
+      await db.prepare(
         `UPDATE question_papers
          SET reviewed_by = ?,
              status = 'under_review',
-             updated_at = datetime('now')
+             updated_at = ecms_timestamp()
          WHERE id = ?`
       ).run(reviewerFacultyId, paperId);
 
-      db.prepare(
+      await db.prepare(
         `INSERT INTO notifications (user_id, title, message, type, link)
          VALUES (?, ?, ?, 'info', ?)`
       ).run(
@@ -477,8 +433,8 @@ router.put('/:id/assign-scrutiny', (req, res) => {
       );
     });
 
-    assignAndNotify();
-    const updatedPaper = getQuestionPaperById(paperId);
+    await assignAndNotify();
+    const updatedPaper = await getQuestionPaperById(paperId);
 
     return res.json({
       message: 'Question paper assigned for scrutiny.',
@@ -495,7 +451,7 @@ router.put('/:id/assign-scrutiny', (req, res) => {
  * Assigned faculty reviewer submits scrutiny review.
  * Body: status ('approved' or 'rejected'), review_comments.
  */
-router.put('/:id/review', (req, res) => {
+router.put('/:id/review', async (req, res) => {
   try {
     if (req.user.role !== 'faculty') {
       return res.status(403).json({ error: 'Only faculty members can submit scrutiny reviews.' });
@@ -517,7 +473,7 @@ router.put('/:id/review', (req, res) => {
         ? String(body.review_comments).trim()
         : null;
 
-    const questionPaper = getQuestionPaperById(paperId);
+    const questionPaper = await getQuestionPaperById(paperId);
     if (!questionPaper) {
       return res.status(404).json({ error: 'Question paper not found.' });
     }
@@ -536,13 +492,13 @@ router.put('/:id/review', (req, res) => {
     }
 
     // 2. Update question_papers status and review fields & 3. Notify original uploader
-    const submitReviewAndNotify = db.transaction(() => {
-      db.prepare(
+    const submitReviewAndNotify = db.transaction(async () => {
+      await db.prepare(
         `UPDATE question_papers
          SET status = ?,
              review_comments = ?,
-             reviewed_date = datetime('now'),
-             updated_at = datetime('now')
+             reviewed_date = ecms_timestamp(),
+             updated_at = ecms_timestamp()
          WHERE id = ?`
       ).run(status, reviewComments, paperId);
 
@@ -552,7 +508,7 @@ router.put('/:id/review', (req, res) => {
       const commentsNote = reviewComments ? ` Comments: ${reviewComments}` : '';
       const message = `Your question paper for ${questionPaper.course_code} - ${questionPaper.course_name} (${questionPaper.examination_name}) has been ${status}.${commentsNote}`;
 
-      db.prepare(
+      await db.prepare(
         `INSERT INTO notifications (user_id, title, message, type, link)
          VALUES (?, ?, ?, ?, ?)`
       ).run(
@@ -564,8 +520,8 @@ router.put('/:id/review', (req, res) => {
       );
     });
 
-    submitReviewAndNotify();
-    const updatedPaper = getQuestionPaperById(paperId);
+    await submitReviewAndNotify();
+    const updatedPaper = await getQuestionPaperById(paperId);
 
     return res.json({
       message: `Question paper ${status} successfully.`,

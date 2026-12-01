@@ -1,32 +1,19 @@
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
 const PDFDocument = require('pdfkit');
 const db = require('../db');
+const { fileKey, saveFile, loadFile, sendFile } = require('../files');
 const { authenticateToken } = require('../middleware/auth');
 
 const router = express.Router();
-
-const HALLTICKETS_DIR = path.join(__dirname, '..', 'uploads', 'halltickets');
-fs.mkdirSync(HALLTICKETS_DIR, { recursive: true });
 
 // All hall ticket routes require authentication
 router.use(authenticateToken);
 
 /**
- * Ensure the hall tickets upload directory exists.
- */
-function ensureHallTicketsDir() {
-  if (!fs.existsSync(HALLTICKETS_DIR)) {
-    fs.mkdirSync(HALLTICKETS_DIR, { recursive: true });
-  }
-}
-
-/**
  * Generate a unique hall ticket number in the format HT-YYYYMMDD-XXXXX.
  */
-function generateHallTicketNumber() {
+async function generateHallTicketNumber() {
   const now = new Date();
   const yyyy = now.getFullYear();
   const mm = String(now.getMonth() + 1).padStart(2, '0');
@@ -38,7 +25,7 @@ function generateHallTicketNumber() {
   for (let attempt = 0; attempt < 20; attempt++) {
     const randomPart = String(crypto.randomInt(10000, 100000));
     const candidate = `HT-${datePart}-${randomPart}`;
-    if (!checkStmt.get(candidate)) {
+    if (!await checkStmt.get(candidate)) {
       return candidate;
     }
   }
@@ -53,8 +40,8 @@ function generateHallTicketNumber() {
  * Uses exam_registration_courses when populated, otherwise falls back to
  * all courses scheduled under the examination.
  */
-function getScheduledCourses(registrationId, examinationId) {
-  const registeredCourses = db.prepare(`
+async function getScheduledCourses(registrationId, examinationId) {
+  const registeredCourses = await db.prepare(`
     SELECT
       c.id AS course_id,
       c.code AS course_code,
@@ -80,7 +67,7 @@ function getScheduledCourses(registrationId, examinationId) {
     return registeredCourses;
   }
 
-  return db.prepare(`
+  return await db.prepare(`
     SELECT
       c.id AS course_id,
       c.code AS course_code,
@@ -104,8 +91,8 @@ function getScheduledCourses(registrationId, examinationId) {
 /**
  * Retrieve the configured institution name from institution_config.
  */
-function getInstitutionName() {
-  const row = db
+async function getInstitutionName() {
+  const row = await db
     .prepare("SELECT config_value FROM institution_config WHERE config_key = 'institution_name'")
     .get();
   return row && row.config_value ? row.config_value : 'Examination Cell Management System';
@@ -121,30 +108,13 @@ function formatDate(dateStr) {
   return parsed.toISOString().slice(0, 10);
 }
 
-/**
- * Resolve and validate the PDF file path on disk.
- */
-function resolvePdfPath(storedPath) {
-  if (!storedPath) return null;
-  if (path.isAbsolute(storedPath)) {
-    return storedPath;
-  }
-  return path.resolve(HALLTICKETS_DIR, path.basename(storedPath));
-}
-
-/**
- * Generate a Hall Ticket PDF document using pdfkit and write it to filePath.
- */
-function generateHallTicketPDF(filePath, data) {
+function generateHallTicketPDF(data) {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ margin: 50, size: 'A4' });
-    const stream = fs.createWriteStream(filePath);
-
-    stream.on('finish', () => resolve(filePath));
-    stream.on('error', (err) => reject(err));
-    doc.on('error', (err) => reject(err));
-
-    doc.pipe(stream);
+    const chunks = [];
+    doc.on('data', (chunk) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
 
     const leftMargin = 50;
     const rightMargin = 545;
@@ -375,8 +345,8 @@ function generateHallTicketPDF(filePath, data) {
 /**
  * Fetch full hall ticket record by ID with student and examination details.
  */
-function fetchHallTicketDetails(id) {
-  return db.prepare(`
+async function fetchHallTicketDetails(id) {
+  return await db.prepare(`
     SELECT
       ht.*,
       (u.first_name || ' ' || u.last_name) AS student_name,
@@ -420,11 +390,9 @@ router.post('/generate', async (req, res) => {
     return res.status(400).json({ error: 'Valid registration_id is required' });
   }
 
-  let generatedFilePath = null;
-
   try {
     // 1. Verify registration exists
-    const registration = db.prepare(`
+    const registration = await db.prepare(`
       SELECT
         er.*,
         u.user_id AS user_code,
@@ -476,7 +444,7 @@ router.post('/generate', async (req, res) => {
     }
 
     // 4. Check hall ticket doesn't already exist for this student+exam
-    const existingTicket = db
+    const existingTicket = await db
       .prepare('SELECT * FROM hall_tickets WHERE student_id = ? AND examination_id = ?')
       .get(registration.student_id, registration.examination_id);
 
@@ -488,22 +456,20 @@ router.post('/generate', async (req, res) => {
     }
 
     // 5. Get exam schedule data from examination_courses
-    const courses = getScheduledCourses(registration.id, registration.examination_id);
+    const courses = await getScheduledCourses(registration.id, registration.examination_id);
 
     // 6. Generate hall_ticket_number (HT-YYYYMMDD-XXXXX)
-    const hallTicketNumber = generateHallTicketNumber();
+    const hallTicketNumber = await generateHallTicketNumber();
 
-    // 7 & 8. Generate PDF and save to uploads/halltickets/ directory
-    ensureHallTicketsDir();
     const fileName = `${hallTicketNumber}.pdf`;
-    generatedFilePath = path.join(HALLTICKETS_DIR, fileName);
+    const storageKey = fileKey('halltickets');
 
-    const institutionName = getInstitutionName();
+    const institutionName = await getInstitutionName();
     const studentName = `${registration.first_name} ${registration.last_name}`.trim();
     const studentCode = registration.roll_number || registration.user_code;
     const issuedDate = new Date().toISOString();
 
-    await generateHallTicketPDF(generatedFilePath, {
+    const pdf = await generateHallTicketPDF({
       institutionName,
       hallTicketNumber,
       issuedDate,
@@ -520,7 +486,8 @@ router.post('/generate', async (req, res) => {
     });
 
     // 9 & 10. Store hall_ticket record in DB and create notification atomically
-    const createHallTicketTx = db.transaction(() => {
+    const createHallTicketTx = db.transaction(async () => {
+      await saveFile(storageKey, pdf, 'application/pdf', fileName);
       const insertTicket = db.prepare(`
         INSERT INTO hall_tickets (
           hall_ticket_number,
@@ -530,21 +497,21 @@ router.post('/generate', async (req, res) => {
           issued_date,
           is_valid,
           pdf_path
-        ) VALUES (?, ?, ?, ?, ?, 1, ?)
+        ) VALUES (?, ?, ?, ?, ?, 1, ?) RETURNING id
       `);
 
-      const ticketResult = insertTicket.run(
+      const ticketResult = await insertTicket.run(
         hallTicketNumber,
         registration.id,
         registration.student_id,
         registration.examination_id,
         issuedDate,
-        generatedFilePath
+        storageKey
       );
 
-      const ticketId = ticketResult.lastInsertRowid;
+      const ticketId = ticketResult.insertedId;
 
-      db.prepare(`
+      await db.prepare(`
         INSERT INTO notifications (user_id, title, message, type, link)
         VALUES (?, ?, ?, 'success', ?)
       `).run(
@@ -557,8 +524,8 @@ router.post('/generate', async (req, res) => {
       return ticketId;
     });
 
-    const newTicketId = createHallTicketTx();
-    const createdTicket = fetchHallTicketDetails(newTicketId);
+    const newTicketId = await createHallTicketTx();
+    const createdTicket = await fetchHallTicketDetails(newTicketId);
 
     return res.status(201).json({
       message: 'Hall ticket generated successfully',
@@ -568,15 +535,7 @@ router.post('/generate', async (req, res) => {
       },
     });
   } catch (error) {
-    if (generatedFilePath && fs.existsSync(generatedFilePath)) {
-      try {
-        fs.unlinkSync(generatedFilePath);
-      } catch (cleanupErr) {
-        console.error('Failed to clean up orphaned hall ticket PDF:', cleanupErr);
-      }
-    }
-
-    if (error && error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+    if (error && error.code === '23505') {
       return res.status(409).json({
         error: 'Hall ticket already exists for this student and examination',
       });
@@ -592,7 +551,7 @@ router.post('/generate', async (req, res) => {
  * List hall tickets. Students see own, admin sees all.
  * Includes student name and exam name.
  */
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     const conditions = [];
     const params = [];
@@ -620,7 +579,7 @@ router.get('/', (req, res) => {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const hallTickets = db.prepare(`
+    const hallTickets = await db.prepare(`
       SELECT
         ht.*,
         (u.first_name || ' ' || u.last_name) AS student_name,
@@ -654,14 +613,14 @@ router.get('/', (req, res) => {
  * GET /:id
  * Get hall ticket details.
  */
-router.get('/:id', (req, res) => {
+router.get('/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: 'Invalid hall ticket ID' });
   }
 
   try {
-    const hallTicket = fetchHallTicketDetails(id);
+    const hallTicket = await fetchHallTicketDetails(id);
     if (!hallTicket) {
       return res.status(404).json({ error: 'Hall ticket not found' });
     }
@@ -670,7 +629,7 @@ router.get('/:id', (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    const courses = getScheduledCourses(hallTicket.registration_id, hallTicket.examination_id);
+    const courses = await getScheduledCourses(hallTicket.registration_id, hallTicket.examination_id);
 
     return res.json({
       hall_ticket: {
@@ -688,14 +647,14 @@ router.get('/:id', (req, res) => {
  * GET /:id/download
  * Download hall ticket PDF.
  */
-router.get('/:id/download', (req, res) => {
+router.get('/:id/download', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: 'Invalid hall ticket ID' });
   }
 
   try {
-    const hallTicket = db.prepare('SELECT * FROM hall_tickets WHERE id = ?').get(id);
+    const hallTicket = await db.prepare('SELECT * FROM hall_tickets WHERE id = ?').get(id);
     if (!hallTicket) {
       return res.status(404).json({ error: 'Hall ticket not found' });
     }
@@ -704,26 +663,9 @@ router.get('/:id/download', (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    const filePath = resolvePdfPath(hallTicket.pdf_path);
-    if (!filePath || !fs.existsSync(filePath)) {
-      return res.status(404).json({ error: 'Hall ticket PDF file not found' });
-    }
-
-    const downloadFilename = `${hallTicket.hall_ticket_number}.pdf`;
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
-
-    const fileStream = fs.createReadStream(filePath);
-    fileStream.on('error', (err) => {
-      console.error('Error streaming hall ticket PDF:', err);
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'Failed to stream hall ticket PDF' });
-      } else {
-        res.end();
-      }
-    });
-
-    fileStream.pipe(res);
+    const file = hallTicket.pdf_path && await loadFile(hallTicket.pdf_path);
+    if (!file) return res.status(404).json({ error: 'Hall ticket PDF file not found' });
+    return sendFile(res, file);
   } catch (error) {
     console.error('Error downloading hall ticket:', error);
     return res.status(500).json({ error: 'Failed to download hall ticket' });

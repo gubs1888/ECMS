@@ -28,7 +28,7 @@ ECMS is an institution-independent examination management platform designed for 
 |-----------|-----------|
 | Frontend | React 19, TypeScript, Tailwind CSS, Vite |
 | Backend | Node.js, Express.js |
-| Database | SQLite (via better-sqlite3) — easily swappable to PostgreSQL |
+| Database | PostgreSQL via node-postgres |
 | Authentication | JWT (JSON Web Tokens), bcryptjs |
 | PDF Generation | PDFKit |
 | File Upload | Multer |
@@ -40,8 +40,8 @@ ECMS is an institution-independent examination management platform designed for 
 
 ```
 ┌─────────────────┐     ┌──────────────────┐     ┌──────────────┐
-│   React SPA     │────▶│  Express API     │────▶│   SQLite DB  │
-│   (Port 5173)   │     │  (Port 5000)     │     │   (data/)    │
+│   React SPA     │────▶│  Express API     │────▶│   PostgreSQL  │
+│   (Port 5173)   │     │  (Port 5000)     │     │               │
 │                 │     │                  │     │              │
 │  - Auth Context │     │  - JWT Auth      │     │  - Users     │
 │  - Role Routes  │     │  - RBAC          │     │  - Exams     │
@@ -53,7 +53,7 @@ ECMS is an institution-independent examination management platform designed for 
 
 ## Database Information
 
-The database uses SQLite for portability, stored at `server/data/ecms.db`. The schema follows six logical data stores from the SRS:
+PostgreSQL stores application records and document contents. The schema follows six logical data stores from the SRS:
 
 1. **User Credentials Database** — Users, student profiles, faculty profiles
 2. **Registration & Payment Database** — Exam registrations, payment transactions
@@ -62,14 +62,14 @@ The database uses SQLite for portability, stored at `server/data/ecms.db`. The s
 5. **Marks & Results Database** — Marks, results, grade cards
 6. **Registration, Course & Fee Database** — Courses, departments, fee structures
 
-Migrations run automatically on server startup and when running `npm run migrate --prefix server`. They create schema and baseline configuration only; users and academic transaction data are not demo-seeded. The server database path defaults to `server/data/ecms.db` (or `DATABASE_PATH`).
+Migrations run on server startup and on first API use in a Vercel function. You can also run `npm run migrate --prefix server`. Migrations create schema and neutral configuration. Existing SQLite files are kept as legacy data. A new PostgreSQL deployment starts with an empty roster and transaction history.
 
 ## Installation Instructions
 
 ### Prerequisites
 
-- **Node.js** v18 or later
-- **npm** v9 or later
+- **Node.js** 22
+- **npm** and a PostgreSQL database
 
 ### Clone the Repository
 
@@ -103,7 +103,7 @@ Edit `.env` and configure:
 ```env
 PORT=5000
 NODE_ENV=development
-DATABASE_PATH=./data/ecms.db
+DATABASE_URL=<private-postgresql-connection-string>
 JWT_SECRET=<private-random-secret-at-least-32-characters>
 JWT_EXPIRES_IN=24h
 CORS_ORIGIN=http://localhost:5173
@@ -115,7 +115,7 @@ CORS_ORIGIN=http://localhost:5173
 
 ### 1. Initialize the Database
 
-The database is automatically created and migrated on first server start.
+Create a PostgreSQL database, configure `DATABASE_URL`, and start the server to apply the schema.
 
 ### 2. Provision an Administrator (when needed)
 
@@ -148,14 +148,9 @@ The application will be available at `http://localhost:5173`
 4. Create faculty accounts
 5. Students can self-register
 
-## How to Configure the Database
+## PostgreSQL configuration
 
-The database is SQLite-based and requires no external database server. The database file is automatically created at `server/data/ecms.db`.
-
-To use PostgreSQL instead:
-1. Replace `better-sqlite3` with `pg` in `server/package.json`
-2. Update `server/src/db.js` to use the PostgreSQL client
-3. Adjust SQL syntax in migration and route files (e.g., `AUTOINCREMENT` → `SERIAL`)
+Set `DATABASE_URL` to the provider's pooled connection string when using Vercel. Keep it in the server environment. The React client calls relative `/api` routes on the same origin. Question papers, UFM evidence, hall tickets, and grade cards are stored in PostgreSQL and served through authenticated routes.
 
 ## Payment Integration Configuration
 
@@ -184,39 +179,15 @@ To execute tests:
 3. Follow the test cases in the Excel workbook
 4. Record actual results in the "Actual Result" and "Status" columns
 
-## Deployment Instructions
+## Vercel deployment
 
-### Vercel frontend with a persistent API host
+1. Link the repository **root** to a Vercel Hobby project. The root `vercel.json` builds the React client and serves Express at `/api`.
+2. Connect a PostgreSQL database from the Vercel Marketplace. For a college demo, the Neon Free plan is the intended choice. Connect the database to the Production environment and verify that Vercel provides `DATABASE_URL` or `POSTGRES_URL`.
+3. Set a private random `JWT_SECRET` of 32 or more characters as a sensitive Production environment variable.
+4. Deploy from the repository root with `vercel deploy --prod`. Check `/api/health` and open a React route such as `/login` directly.
+5. To provision the first administrator, run `npm run seed-admin --prefix server` in a trusted local shell with the production database connection and the five explicit `ADMIN_*` values described above. Keep those one-time values out of the Vercel runtime. Use the administrator UI to add the department, session, hall, course, and faculty assignments before trying student registration.
 
-The Vercel project deploys the React client from the `client` directory. Keep the Express API, SQLite database and uploads on a separate host with persistent storage. Vercel can run Express as a Function, but it does not provide durable local files for the database and uploads.
-
-1. Create a Vercel project from this repository and set the project root directory to `client`.
-2. Set the Vercel environment variable `VITE_API_BASE_URL` to the deployed API URL ending in `/api` (for example, `https://YOUR_API_HOST/api`). The client falls back to `/api` for local development.
-3. Set the API host's `CORS_ORIGIN` to the exact Vercel production origin. Keep `JWT_SECRET` private and use a persistent path for `DATABASE_PATH` and `UPLOAD_DIR`.
-4. Deploy the Vercel project. `client/vercel.json` routes client-side paths back to the SPA entry point.
-5. Provision the first administrator on the API host with `npm run seed-admin --prefix server`, using explicit administrator environment values. Never place credentials or a local database in the repository.
-
-The Vercel client and API must both use HTTPS in deployment. Payment completion is unavailable until a real provider integration is implemented.
-
-### Other production builds
-
-```bash
-# Build frontend
-cd client
-npm run build
-
-# Deploy client/dist as static files; the API is hosted separately.
-```
-
-### Environment Checklist
-
-- [ ] Set `NODE_ENV=production`
-- [ ] Generate and set a strong `JWT_SECRET`
-- [ ] Configure CORS origin for your domain
-- [ ] Set up HTTPS/TLS
-- [ ] Configure backup for the database file
-- [ ] Set up process manager (PM2, systemd)
-- [ ] Configure reverse proxy (Nginx, Apache)
+Vercel deployments accept files up to 4 MiB per upload. Payment processing requires a real provider integration and remains outside the demo.
 
 ## API Documentation
 
@@ -261,8 +232,6 @@ ECMS/
 │   │   ├── routes/            # API route handlers
 │   │   ├── db.js              # Database connection
 │   │   └── index.js           # Server entry point
-│   ├── uploads/               # File uploads
-│   ├── data/                  # SQLite database
 │   ├── .env.example
 │   └── package.json
 ├── ECMS_Test_Plan.xlsx        # Test plan workbook (cases currently Not Run)
@@ -277,7 +246,6 @@ ECMS/
 - Payment provider integration and credentials are not configured; successful payment recording is disabled until verified callbacks are available.
 - Automated backend/integration/security tests and browser acceptance checks have not been added or run.
 - The SRS and functional/DFD documents were supplied and reviewed; see `REQUIREMENT_TRACEABILITY.md` for the source-based mapping and limitations.
-- The workspace has no usable Git history or remote configured, so it has not been published and no `ECMS.txt` repository URL is provided.
 
 ## License
 

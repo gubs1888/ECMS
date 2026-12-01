@@ -3,8 +3,7 @@ import {
   ShieldAlert,
   Plus,
   Eye,
-  FileText,
-  ExternalLink,
+  Download,
   Calendar,
   BookOpen,
   User,
@@ -45,7 +44,7 @@ import {
   SearchInput,
   StatCard,
 } from '@/components/ui';
-import api from '@/lib/api';
+import api, { downloadAttachment, maxUploadMiB } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 
 type UfmStatus = 'reported' | 'under_investigation' | 'confirmed' | 'dismissed';
@@ -155,7 +154,7 @@ interface ApiErrorPayload {
 }
 
 const ITEMS_PER_PAGE = 10;
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_SIZE_BYTES = maxUploadMiB * 1024 ** 2;
 const ALLOWED_EVIDENCE_EXTENSIONS = [
   '.jpg',
   '.jpeg',
@@ -247,11 +246,6 @@ function getUfmStatusBadge(status: UfmStatus): {
   }
 }
 
-function isImageEvidence(path: string | null | undefined): boolean {
-  if (!path) return false;
-  return /\.(jpg|jpeg|png|gif|webp)$/i.test(path);
-}
-
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -261,6 +255,15 @@ function formatFileSize(bytes: number): string {
 export default function UFMPage() {
   const { user } = useAuth();
   const { toast } = useToast();
+
+  async function downloadEvidence(id: number) {
+    try {
+      await downloadAttachment(`/seating/ufm/${id}/evidence`, `ufm-evidence-${id}`);
+    } catch {
+      toast({ title: 'Could not download evidence', variant: 'destructive' });
+    }
+  }
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Main UFM records state
@@ -613,7 +616,7 @@ export default function UFMPage() {
     }
 
     if (file.size > MAX_FILE_SIZE_BYTES) {
-      setFormError('Evidence file size exceeds the maximum allowed limit of 10 MB.');
+      setFormError(`Evidence exceeds the ${maxUploadMiB} MiB limit.`);
       e.target.value = '';
       setEvidenceFile(null);
       return;
@@ -1132,7 +1135,7 @@ export default function UFMPage() {
               </div>
             ) : (
               <p className="text-xs text-gray-500">
-                Accepted formats: JPG, PNG, GIF, WebP, PDF, DOC, DOCX, TXT (max 10 MB).
+                Accepted formats: JPG, PNG, GIF, WebP, PDF, DOC, DOCX, TXT (max {maxUploadMiB} MiB).
               </p>
             )}
           </div>
@@ -1267,32 +1270,11 @@ export default function UFMPage() {
             <div>
               <Label className="text-gray-700">Evidence</Label>
               {selectedUfm.evidence_file ? (
-                <div className="mt-1.5 space-y-2 rounded-md border border-gray-200 p-3">
-                  {isImageEvidence(selectedUfm.evidence_file) && (
-                    <img
-                      src={selectedUfm.evidence_file}
-                      alt={`Evidence for UFM case ${selectedUfm.id}`}
-                      className="max-h-64 w-full rounded bg-gray-100 object-contain"
-                    />
-                  )}
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 truncate text-sm text-gray-700">
-                      <FileText className="h-4 w-4 shrink-0 text-blue-600" />
-                      <span className="truncate">
-                        {selectedUfm.evidence_file.split('/').pop() || selectedUfm.evidence_file}
-                      </span>
-                    </div>
-                    <a
-                      href={selectedUfm.evidence_file}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-blue-600 hover:underline"
-                    >
-                      Open File
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
-                  </div>
-                </div>
+                <Button type="button" variant="outline" className="mt-1.5"
+                  onClick={() => void downloadEvidence(selectedUfm.id)}>
+                  <Download className="h-4 w-4" />
+                  Download Evidence
+                </Button>
               ) : (
                 <p className="mt-1 text-sm italic text-gray-500">No evidence file attached.</p>
               )}

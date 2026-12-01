@@ -93,11 +93,11 @@ function parseNumber(value) {
 /**
  * Record an audit log entry without failing the request on log errors.
  */
-function logAudit(req, action, entityType, entityId, details) {
+async function logAudit(req, action, entityType, entityId, details) {
   try {
     const userId = req.user ? (req.user.id ?? req.user.userId ?? null) : null;
     const ipAddress = req.ip || req.connection?.remoteAddress || null;
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, ip_address)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(
@@ -116,8 +116,8 @@ function logAudit(req, action, entityType, entityId, details) {
 /**
  * Fetch a single active examination with joined metadata.
  */
-function fetchExaminationById(examId) {
-  return db.prepare(`
+async function fetchExaminationById(examId) {
+  return await db.prepare(`
     SELECT
       e.*,
       et.name AS examination_type_name,
@@ -143,8 +143,8 @@ function fetchExaminationById(examId) {
 /**
  * Fetch all courses scheduled for an examination.
  */
-function fetchExaminationCourses(examId) {
-  return db.prepare(`
+async function fetchExaminationCourses(examId) {
+  return await db.prepare(`
     SELECT
       ec.id,
       ec.examination_id,
@@ -187,8 +187,8 @@ function fetchExaminationCourses(examId) {
 /**
  * Fetch a single examination-course record with joined details.
  */
-function fetchExaminationCourse(examId, courseId) {
-  return db.prepare(`
+async function fetchExaminationCourse(examId, courseId) {
+  return await db.prepare(`
     SELECT
       ec.id,
       ec.examination_id,
@@ -232,7 +232,7 @@ router.use(authenticateToken);
 /**
  * GET / - List examinations (role-filtered with optional query filters)
  */
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     const { status, session_id, department_id } = req.query;
     const role = req.user.role;
@@ -316,7 +316,7 @@ router.get('/', (req, res) => {
       ORDER BY e.start_date DESC, e.created_at DESC, e.id DESC
     `;
 
-    const examinations = db.prepare(query).all(...params);
+    const examinations = await db.prepare(query).all(...params);
     return res.json({ examinations });
   } catch (err) {
     console.error('Error listing examinations:', err);
@@ -327,19 +327,19 @@ router.get('/', (req, res) => {
 /**
  * GET /:id - Get single examination with its courses (JOIN examination_courses, courses, halls)
  */
-router.get('/:id', (req, res) => {
+router.get('/:id', async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.id);
     if (!examId) {
       return res.status(400).json({ error: 'Invalid examination ID' });
     }
 
-    const examination = fetchExaminationById(examId);
+    const examination = await fetchExaminationById(examId);
     if (!examination) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    const courses = fetchExaminationCourses(examId);
+    const courses = await fetchExaminationCourses(examId);
     return res.json({
       examination: {
         ...examination,
@@ -355,7 +355,7 @@ router.get('/:id', (req, res) => {
 /**
  * POST / - Admin only. Create examination
  */
-router.post('/', authorizeRoles('admin'), (req, res) => {
+router.post('/', authorizeRoles('admin'), async (req, res) => {
   try {
     const {
       name,
@@ -379,7 +379,7 @@ router.post('/', authorizeRoles('admin'), (req, res) => {
     if (!parsedSessionId) {
       return res.status(400).json({ error: 'Valid academic_session_id is required' });
     }
-    const session = db.prepare('SELECT id FROM academic_sessions WHERE id = ? AND is_active = 1').get(parsedSessionId);
+    const session = await db.prepare('SELECT id FROM academic_sessions WHERE id = ? AND is_active = 1').get(parsedSessionId);
     if (!session) {
       return res.status(400).json({ error: 'Academic session not found or inactive' });
     }
@@ -390,7 +390,7 @@ router.post('/', authorizeRoles('admin'), (req, res) => {
       if (!parsedTypeId) {
         return res.status(400).json({ error: 'Invalid examination_type_id' });
       }
-      const examType = db.prepare('SELECT id FROM examination_types WHERE id = ? AND is_active = 1').get(parsedTypeId);
+      const examType = await db.prepare('SELECT id FROM examination_types WHERE id = ? AND is_active = 1').get(parsedTypeId);
       if (!examType) {
         return res.status(400).json({ error: 'Examination type not found or inactive' });
       }
@@ -402,7 +402,7 @@ router.post('/', authorizeRoles('admin'), (req, res) => {
       if (!parsedSemesterId) {
         return res.status(400).json({ error: 'Invalid semester_id' });
       }
-      const semester = db.prepare('SELECT id, academic_session_id FROM semesters WHERE id = ? AND is_active = 1').get(parsedSemesterId);
+      const semester = await db.prepare('SELECT id, academic_session_id FROM semesters WHERE id = ? AND is_active = 1').get(parsedSemesterId);
       if (!semester) {
         return res.status(400).json({ error: 'Semester not found or inactive' });
       }
@@ -417,7 +417,7 @@ router.post('/', authorizeRoles('admin'), (req, res) => {
       if (!parsedDeptId) {
         return res.status(400).json({ error: 'Invalid department_id' });
       }
-      const department = db.prepare('SELECT id FROM departments WHERE id = ? AND is_active = 1').get(parsedDeptId);
+      const department = await db.prepare('SELECT id FROM departments WHERE id = ? AND is_active = 1').get(parsedDeptId);
       if (!department) {
         return res.status(400).json({ error: 'Department not found or inactive' });
       }
@@ -455,7 +455,7 @@ router.post('/', authorizeRoles('admin'), (req, res) => {
       return res.status(400).json({ error: 'registration_start_date cannot be after registration_end_date' });
     }
 
-    const result = db.prepare(`
+    const result = await db.prepare(`
       INSERT INTO examinations (
         name,
         examination_type_id,
@@ -467,7 +467,7 @@ router.post('/', authorizeRoles('admin'), (req, res) => {
         registration_start_date,
         registration_end_date,
         status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
     `).run(
       trimmedName,
       parsedTypeId,
@@ -481,8 +481,8 @@ router.post('/', authorizeRoles('admin'), (req, res) => {
       examStatus
     );
 
-    const created = fetchExaminationById(result.lastInsertRowid);
-    logAudit(req, 'CREATE_EXAMINATION', 'examination', result.lastInsertRowid, { name: trimmedName, status: examStatus });
+    const created = await fetchExaminationById(result.insertedId);
+    await logAudit(req, 'CREATE_EXAMINATION', 'examination', result.insertedId, { name: trimmedName, status: examStatus });
 
     return res.status(201).json({
       message: 'Examination created successfully',
@@ -497,14 +497,14 @@ router.post('/', authorizeRoles('admin'), (req, res) => {
 /**
  * PUT /:id - Admin only. Update examination
  */
-router.put('/:id', authorizeRoles('admin'), (req, res) => {
+router.put('/:id', authorizeRoles('admin'), async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.id);
     if (!examId) {
       return res.status(400).json({ error: 'Invalid examination ID' });
     }
 
-    const existing = db.prepare('SELECT * FROM examinations WHERE id = ? AND is_active = 1').get(examId);
+    const existing = await db.prepare('SELECT * FROM examinations WHERE id = ? AND is_active = 1').get(examId);
     if (!existing) {
       return res.status(404).json({ error: 'Examination not found' });
     }
@@ -525,7 +525,7 @@ router.put('/:id', authorizeRoles('admin'), (req, res) => {
       if (!parsedSessionId) {
         return res.status(400).json({ error: 'Invalid academic_session_id' });
       }
-      const session = db.prepare('SELECT id FROM academic_sessions WHERE id = ? AND is_active = 1').get(parsedSessionId);
+      const session = await db.prepare('SELECT id FROM academic_sessions WHERE id = ? AND is_active = 1').get(parsedSessionId);
       if (!session) {
         return res.status(400).json({ error: 'Academic session not found or inactive' });
       }
@@ -542,7 +542,7 @@ router.put('/:id', authorizeRoles('admin'), (req, res) => {
         if (!parsedTypeId) {
           return res.status(400).json({ error: 'Invalid examination_type_id' });
         }
-        const examType = db.prepare('SELECT id FROM examination_types WHERE id = ? AND is_active = 1').get(parsedTypeId);
+        const examType = await db.prepare('SELECT id FROM examination_types WHERE id = ? AND is_active = 1').get(parsedTypeId);
         if (!examType) {
           return res.status(400).json({ error: 'Examination type not found or inactive' });
         }
@@ -565,7 +565,7 @@ router.put('/:id', authorizeRoles('admin'), (req, res) => {
     }
 
     if (nextSemesterId !== null) {
-      const semester = db.prepare('SELECT id, academic_session_id FROM semesters WHERE id = ? AND is_active = 1').get(nextSemesterId);
+      const semester = await db.prepare('SELECT id, academic_session_id FROM semesters WHERE id = ? AND is_active = 1').get(nextSemesterId);
       if (!semester) {
         return res.status(400).json({ error: 'Semester not found or inactive' });
       }
@@ -584,7 +584,7 @@ router.put('/:id', authorizeRoles('admin'), (req, res) => {
         if (!parsedDeptId) {
           return res.status(400).json({ error: 'Invalid department_id' });
         }
-        const department = db.prepare('SELECT id FROM departments WHERE id = ? AND is_active = 1').get(parsedDeptId);
+        const department = await db.prepare('SELECT id FROM departments WHERE id = ? AND is_active = 1').get(parsedDeptId);
         if (!department) {
           return res.status(400).json({ error: 'Department not found or inactive' });
         }
@@ -631,7 +631,7 @@ router.put('/:id', authorizeRoles('admin'), (req, res) => {
       return res.status(400).json({ error: 'registration_start_date cannot be after registration_end_date' });
     }
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE examinations
       SET
         name = ?,
@@ -644,7 +644,7 @@ router.put('/:id', authorizeRoles('admin'), (req, res) => {
         registration_start_date = ?,
         registration_end_date = ?,
         status = ?,
-        updated_at = datetime('now')
+        updated_at = ecms_timestamp()
       WHERE id = ?
     `).run(
       nextName,
@@ -660,8 +660,8 @@ router.put('/:id', authorizeRoles('admin'), (req, res) => {
       examId
     );
 
-    const updated = fetchExaminationById(examId);
-    logAudit(req, 'UPDATE_EXAMINATION', 'examination', examId, { name: nextName, status: nextStatus });
+    const updated = await fetchExaminationById(examId);
+    await logAudit(req, 'UPDATE_EXAMINATION', 'examination', examId, { name: nextName, status: nextStatus });
 
     return res.json({
       message: 'Examination updated successfully',
@@ -676,25 +676,25 @@ router.put('/:id', authorizeRoles('admin'), (req, res) => {
 /**
  * DELETE /:id - Admin only. Soft delete
  */
-router.delete('/:id', authorizeRoles('admin'), (req, res) => {
+router.delete('/:id', authorizeRoles('admin'), async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.id);
     if (!examId) {
       return res.status(400).json({ error: 'Invalid examination ID' });
     }
 
-    const existing = db.prepare('SELECT id, name FROM examinations WHERE id = ? AND is_active = 1').get(examId);
+    const existing = await db.prepare('SELECT id, name FROM examinations WHERE id = ? AND is_active = 1').get(examId);
     if (!existing) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE examinations
-      SET is_active = 0, updated_at = datetime('now')
+      SET is_active = 0, updated_at = ecms_timestamp()
       WHERE id = ?
     `).run(examId);
 
-    logAudit(req, 'DELETE_EXAMINATION', 'examination', examId, { name: existing.name });
+    await logAudit(req, 'DELETE_EXAMINATION', 'examination', examId, { name: existing.name });
 
     return res.json({
       message: 'Examination deleted successfully',
@@ -709,7 +709,7 @@ router.delete('/:id', authorizeRoles('admin'), (req, res) => {
 /**
  * PUT /:id/status - Admin only. Update examination status
  */
-router.put('/:id/status', authorizeRoles('admin'), (req, res) => {
+router.put('/:id/status', authorizeRoles('admin'), async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.id);
     if (!examId) {
@@ -723,19 +723,19 @@ router.put('/:id/status', authorizeRoles('admin'), (req, res) => {
       });
     }
 
-    const existing = db.prepare('SELECT id, status FROM examinations WHERE id = ? AND is_active = 1').get(examId);
+    const existing = await db.prepare('SELECT id, status FROM examinations WHERE id = ? AND is_active = 1').get(examId);
     if (!existing) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE examinations
-      SET status = ?, updated_at = datetime('now')
+      SET status = ?, updated_at = ecms_timestamp()
       WHERE id = ?
     `).run(status, examId);
 
-    const updated = fetchExaminationById(examId);
-    logAudit(req, 'UPDATE_EXAMINATION_STATUS', 'examination', examId, {
+    const updated = await fetchExaminationById(examId);
+    await logAudit(req, 'UPDATE_EXAMINATION_STATUS', 'examination', examId, {
       previous_status: existing.status,
       new_status: status,
     });
@@ -757,19 +757,19 @@ router.put('/:id/status', authorizeRoles('admin'), (req, res) => {
 /**
  * GET /:examId/courses - Admin only. List courses for an exam with schedule info
  */
-router.get('/:examId/courses', authorizeRoles('admin'), (req, res) => {
+router.get('/:examId/courses', authorizeRoles('admin'), async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.examId);
     if (!examId) {
       return res.status(400).json({ error: 'Invalid examination ID' });
     }
 
-    const exam = db.prepare('SELECT id FROM examinations WHERE id = ? AND is_active = 1').get(examId);
+    const exam = await db.prepare('SELECT id FROM examinations WHERE id = ? AND is_active = 1').get(examId);
     if (!exam) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    const courses = fetchExaminationCourses(examId);
+    const courses = await fetchExaminationCourses(examId);
     return res.json({ courses });
   } catch (err) {
     console.error('Error listing examination courses:', err);
@@ -780,14 +780,14 @@ router.get('/:examId/courses', authorizeRoles('admin'), (req, res) => {
 /**
  * POST /:examId/courses - Admin only. Add course to exam
  */
-router.post('/:examId/courses', authorizeRoles('admin'), (req, res) => {
+router.post('/:examId/courses', authorizeRoles('admin'), async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.examId);
     if (!examId) {
       return res.status(400).json({ error: 'Invalid examination ID' });
     }
 
-    const exam = db.prepare('SELECT id FROM examinations WHERE id = ? AND is_active = 1').get(examId);
+    const exam = await db.prepare('SELECT id FROM examinations WHERE id = ? AND is_active = 1').get(examId);
     if (!exam) {
       return res.status(404).json({ error: 'Examination not found' });
     }
@@ -807,12 +807,12 @@ router.post('/:examId/courses', authorizeRoles('admin'), (req, res) => {
       return res.status(400).json({ error: 'Valid course_id is required' });
     }
 
-    const course = db.prepare('SELECT id, max_marks, passing_marks FROM courses WHERE id = ? AND is_active = 1').get(parsedCourseId);
+    const course = await db.prepare('SELECT id, max_marks, passing_marks FROM courses WHERE id = ? AND is_active = 1').get(parsedCourseId);
     if (!course) {
       return res.status(404).json({ error: 'Course not found or inactive' });
     }
 
-    const duplicate = db.prepare(
+    const duplicate = await db.prepare(
       'SELECT id FROM examination_courses WHERE examination_id = ? AND course_id = ?'
     ).get(examId, parsedCourseId);
     if (duplicate) {
@@ -843,7 +843,7 @@ router.post('/:examId/courses', authorizeRoles('admin'), (req, res) => {
       if (!parsedHallId) {
         return res.status(400).json({ error: 'Invalid hall_id' });
       }
-      const hall = db.prepare('SELECT id FROM halls WHERE id = ? AND is_active = 1').get(parsedHallId);
+      const hall = await db.prepare('SELECT id FROM halls WHERE id = ? AND is_active = 1').get(parsedHallId);
       if (!hall) {
         return res.status(400).json({ error: 'Hall not found or inactive' });
       }
@@ -869,7 +869,7 @@ router.post('/:examId/courses', authorizeRoles('admin'), (req, res) => {
       return res.status(400).json({ error: 'passing_marks cannot exceed max_marks' });
     }
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO examination_courses (
         examination_id,
         course_id,
@@ -891,8 +891,8 @@ router.post('/:examId/courses', authorizeRoles('admin'), (req, res) => {
       parsedPassingMarks
     );
 
-    const created = fetchExaminationCourse(examId, parsedCourseId);
-    logAudit(req, 'ADD_EXAM_COURSE', 'examination_course', created.id, {
+    const created = await fetchExaminationCourse(examId, parsedCourseId);
+    await logAudit(req, 'ADD_EXAM_COURSE', 'examination_course', created.id, {
       examination_id: examId,
       course_id: parsedCourseId,
     });
@@ -910,7 +910,7 @@ router.post('/:examId/courses', authorizeRoles('admin'), (req, res) => {
 /**
  * PUT /:examId/courses/:courseId - Admin only. Update exam-course schedule
  */
-router.put('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) => {
+router.put('/:examId/courses/:courseId', authorizeRoles('admin'), async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.examId);
     const courseId = parsePositiveInt(req.params.courseId);
@@ -918,12 +918,12 @@ router.put('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) => 
       return res.status(400).json({ error: 'Invalid examination ID or course ID' });
     }
 
-    const exam = db.prepare('SELECT id FROM examinations WHERE id = ? AND is_active = 1').get(examId);
+    const exam = await db.prepare('SELECT id FROM examinations WHERE id = ? AND is_active = 1').get(examId);
     if (!exam) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    const existing = db.prepare(`
+    const existing = await db.prepare(`
       SELECT ec.*, c.max_marks AS course_max_marks, c.passing_marks AS course_passing_marks
       FROM examination_courses ec
       INNER JOIN courses c ON ec.course_id = c.id
@@ -973,7 +973,7 @@ router.put('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) => 
         if (!parsedHallId) {
           return res.status(400).json({ error: 'Invalid hall_id' });
         }
-        const hall = db.prepare('SELECT id FROM halls WHERE id = ? AND is_active = 1').get(parsedHallId);
+        const hall = await db.prepare('SELECT id FROM halls WHERE id = ? AND is_active = 1').get(parsedHallId);
         if (!hall) {
           return res.status(400).json({ error: 'Hall not found or inactive' });
         }
@@ -1015,7 +1015,7 @@ router.put('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) => 
       return res.status(400).json({ error: 'passing_marks cannot exceed max_marks' });
     }
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE examination_courses
       SET
         exam_date = ?,
@@ -1036,8 +1036,8 @@ router.put('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) => 
       courseId
     );
 
-    const updated = fetchExaminationCourse(examId, courseId);
-    logAudit(req, 'UPDATE_EXAM_COURSE', 'examination_course', existing.id, {
+    const updated = await fetchExaminationCourse(examId, courseId);
+    await logAudit(req, 'UPDATE_EXAM_COURSE', 'examination_course', existing.id, {
       examination_id: examId,
       course_id: courseId,
     });
@@ -1055,7 +1055,7 @@ router.put('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) => 
 /**
  * DELETE /:examId/courses/:courseId - Admin only. Remove course from exam
  */
-router.delete('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) => {
+router.delete('/:examId/courses/:courseId', authorizeRoles('admin'), async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.examId);
     const courseId = parsePositiveInt(req.params.courseId);
@@ -1063,12 +1063,12 @@ router.delete('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) 
       return res.status(400).json({ error: 'Invalid examination ID or course ID' });
     }
 
-    const exam = db.prepare('SELECT id FROM examinations WHERE id = ? AND is_active = 1').get(examId);
+    const exam = await db.prepare('SELECT id FROM examinations WHERE id = ? AND is_active = 1').get(examId);
     if (!exam) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    const existing = db.prepare(
+    const existing = await db.prepare(
       'SELECT id FROM examination_courses WHERE examination_id = ? AND course_id = ?'
     ).get(examId, courseId);
 
@@ -1076,9 +1076,9 @@ router.delete('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) 
       return res.status(404).json({ error: 'Course is not scheduled in this examination' });
     }
 
-    db.prepare('DELETE FROM examination_courses WHERE examination_id = ? AND course_id = ?').run(examId, courseId);
+    await db.prepare('DELETE FROM examination_courses WHERE examination_id = ? AND course_id = ?').run(examId, courseId);
 
-    logAudit(req, 'REMOVE_EXAM_COURSE', 'examination_course', existing.id, {
+    await logAudit(req, 'REMOVE_EXAM_COURSE', 'examination_course', existing.id, {
       examination_id: examId,
       course_id: courseId,
     });
@@ -1100,19 +1100,19 @@ router.delete('/:examId/courses/:courseId', authorizeRoles('admin'), (req, res) 
  * GET /:examId/timetable - Public (authenticated)
  * Returns the timetable for an exam with course names, dates, times, hall info
  */
-router.get('/:examId/timetable', (req, res) => {
+router.get('/:examId/timetable', async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.examId);
     if (!examId) {
       return res.status(400).json({ error: 'Invalid examination ID' });
     }
 
-    const examination = fetchExaminationById(examId);
+    const examination = await fetchExaminationById(examId);
     if (!examination) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    const timetable = db.prepare(`
+    const timetable = await db.prepare(`
       SELECT
         ec.id,
         ec.examination_id,

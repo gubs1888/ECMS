@@ -1,6 +1,23 @@
 # ECMS Requirement Traceability Matrix
 
 Sources: SRS_Examination_Cell_Management_System.docx sections 3.2 and 3.3; Examination_Cell_Documentation.docx functional requirements, three DFD images, and six data-store entries. The SRS document contains unrelated embedded survey images; those were not treated as ECMS requirements. Institution-specific references in the academic SRS are preserved as source context and are not applied to the institution-independent application.
+## College demonstration
+
+Isolated PostgreSQL API checks exercised six of the eleven numbered modules in the functional requirements document, or 54.5% by module count. This count includes the two authentication modules. The historical SRS estimate below uses different exclusions and partial weighting.
+
+| Document section | Demonstration action |
+|---|---|
+| 1. Student registration and authentication | Register with an active department, then sign in with student email. |
+| 2. Faculty login and authentication | Have the administrator create faculty accounts, then sign in with a faculty ID. |
+| 6. Examination timetable | Add a course, date, time and hall to the exam. Submit a student registration, then view the student timetable. |
+| 7. Question papers and scrutiny | Upload a practice paper as faculty, assign a second faculty member as the administrator, then have the reviewer open and approve the paper. |
+| 8. Seating plans | Allocate a registered student to a hall and seat as faculty, publish, and show the seat from the student account. |
+| 9. Attendance and UFM | Save faculty attendance and report an incident. Show the record and its evidence to the administrator. |
+
+For setup, use **Admin → Departments** for departments, academic sessions and halls, **Admin → Users** to add the two faculty accounts, and **Admin → Courses** to create the course and assign the author to it for the exam's academic session. Set the exam registration window to the rehearsal day. Use records created manually for the demonstration. Pending registration is sufficient for these workflows. The checks exercised API behavior and permission boundaries. Browser acceptance, payment completion and XLSX case execution remain outside this verification.
+
+## Earlier SRS coverage method
+
 Coverage method: each of the nine functional modules in SRS 3.2.3–3.2.11 has equal weight. “Implemented” counts 1, “Partial” counts 0.5, and “Missing” counts 0. Student registration/authentication (3.2.1) and faculty authentication (3.2.2) are excluded. NFR and DFD/data-dictionary rows are tracked but excluded from the functional percentage. Frontend/backend/database status is static inspection; tests remain Not Run. Estimate is not verified operational coverage.
 
 **Static estimated coverage: 50.0% (4.5/9 weighted bundles).**

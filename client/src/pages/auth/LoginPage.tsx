@@ -18,12 +18,12 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 
 interface LoginFormState {
-  email: string;
+  identifier: string;
   password: string;
 }
 
 interface FieldErrors {
-  email?: string;
+  identifier?: string;
   password?: string;
 }
 
@@ -53,7 +53,7 @@ export default function LoginPage() {
   const navigate = useNavigate();
 
   const [formData, setFormData] = useState<LoginFormState>({
-    email: '',
+    identifier: '',
     password: '',
   });
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
@@ -69,12 +69,10 @@ export default function LoginPage() {
 
   const validateForm = useCallback((values: LoginFormState): FieldErrors => {
     const errors: FieldErrors = {};
-    const trimmedEmail = values.email.trim();
+    const identifier = values.identifier.trim();
 
-    if (!trimmedEmail) {
-      errors.email = 'Email is required';
-    } else if (!EMAIL_REGEX.test(trimmedEmail)) {
-      errors.email = 'Please provide a valid email address';
+    if (!identifier) {
+      errors.identifier = 'Email or faculty ID is required';
     }
 
     if (!values.password) {
@@ -115,7 +113,9 @@ export default function LoginPage() {
     setSubmitting(true);
 
     try {
-      await login(formData.email.trim(), formData.password);
+      const identifier = formData.identifier.trim();
+      const credentials = EMAIL_REGEX.test(identifier) ? { email: identifier } : { faculty_id: identifier };
+      await login(credentials, formData.password);
     } catch (err: unknown) {
       const axiosErr = err as AxiosLikeError;
       const responseData = axiosErr?.response?.data;
@@ -123,8 +123,10 @@ export default function LoginPage() {
       if (responseData?.errors && Array.isArray(responseData.errors) && responseData.errors.length > 0) {
         const nextFieldErrors: FieldErrors = {};
         for (const item of responseData.errors) {
-          if (item.field === 'email' || item.field === 'password') {
-            nextFieldErrors[item.field] = item.message;
+          if (item.field === 'email' || item.field === 'faculty_id') {
+            nextFieldErrors.identifier = item.message;
+          } else if (item.field === 'password') {
+            nextFieldErrors.password = item.message;
           }
         }
         if (Object.keys(nextFieldErrors).length > 0) {
@@ -169,7 +171,7 @@ export default function LoginPage() {
           <CardHeader className="space-y-1">
             <CardTitle className="text-xl text-center">Sign in to your account</CardTitle>
             <CardDescription className="text-center">
-              Enter your email and password to access your portal
+              Sign in with your email address or faculty ID
             </CardDescription>
           </CardHeader>
 
@@ -183,24 +185,23 @@ export default function LoginPage() {
               )}
 
               <div className="space-y-2">
-                <Label htmlFor="email">Email Address</Label>
+                <Label htmlFor="identifier">Email or Faculty ID</Label>
                 <div className="relative">
                   <Mail className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400 pointer-events-none" />
                   <Input
-                    id="email"
-                    name="email"
-                    type="email"
-                    autoComplete="email"
-                    placeholder="you@institution.edu"
-                    value={formData.email}
-                    onChange={handleChange('email')}
+                    id="identifier"
+                    name="identifier"
+                    type="text"
+                    autoComplete="username"
+                    value={formData.identifier}
+                    onChange={handleChange('identifier')}
                     disabled={submitting}
-                    aria-invalid={Boolean(fieldErrors.email)}
-                    className={`pl-10 ${fieldErrors.email ? 'border-red-500 focus-visible:ring-red-500' : ''}`}
+                    aria-invalid={Boolean(fieldErrors.identifier)}
+                    className={`pl-10 ${fieldErrors.identifier ? 'border-red-500 focus-visible:ring-red-500' : ''}`}
                   />
                 </div>
-                {fieldErrors.email && (
-                  <p className="text-xs text-red-600">{fieldErrors.email}</p>
+                {fieldErrors.identifier && (
+                  <p className="text-xs text-red-600">{fieldErrors.identifier}</p>
                 )}
               </div>
 

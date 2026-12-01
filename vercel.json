@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "regions": ["sin1"],
+  "installCommand": "npm ci --prefix client && npm ci --prefix server",
+  "buildCommand": "VITE_MAX_UPLOAD_MIB=4 npm run build --prefix client",
+  "outputDirectory": "client/dist",
+  "rewrites": [
+    { "source": "/api", "destination": "/api/dispatch?__ecms_path=health" },
+    { "source": "/api/:path+", "destination": "/api/dispatch?__ecms_path=:path" },
+    { "source": "/((?!api(?:/|$)|assets(?:/|$)).*)", "destination": "/index.html" }
+  ]
+}

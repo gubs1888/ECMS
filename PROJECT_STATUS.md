@@ -1,6 +1,16 @@
 # ECMS Project Status
 
-Updated: 2026-11-30
+Updated: 2026-12-01
+
+## PostgreSQL and Vercel handoff
+
+- ECMS now uses PostgreSQL for application records and uploaded documents. Existing SQLite files were left in place and their records were not transferred to the deployment.
+- Production is live at [ecms-psi.vercel.app](https://ecms-psi.vercel.app). The linked Vercel project has a sensitive JWT signing key and a Neon Free PostgreSQL database in Singapore.
+- Public production checks passed for the login page, its JavaScript asset, the health endpoint and the department catalog. The administrator department route returned HTTP 401 without a token.
+- PostgreSQL schema setup and six demonstration workflows passed isolated API checks. See [REQUIREMENT_TRACEABILITY.md](REQUIREMENT_TRACEABILITY.md) for the exact workflows. The checks used test-only data and an embedded PostgreSQL engine.
+- No production administrator or student, faculty, examination, payment or grades records were provisioned. The first administrator requires explicit values through `npm run seed-admin --prefix server`.
+
+The sections below record the earlier SQLite implementation and verification history.
 
 ## Initial state discovered
 

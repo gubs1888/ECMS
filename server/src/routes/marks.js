@@ -1,26 +1,10 @@
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
 const PDFDocument = require('pdfkit');
 const db = require('../db');
+const { saveFile, loadFile, sendFile } = require('../files');
 const { authenticateToken, authorizeRoles } = require('../middleware/auth');
 
 const router = express.Router();
-
-// Ensure upload directories exist
-const UPLOAD_BASE_DIR = process.env.UPLOAD_DIR
-  ? path.resolve(process.env.UPLOAD_DIR)
-  : path.join(__dirname, '..', 'uploads');
-const GRADECARDS_DIR = path.join(UPLOAD_BASE_DIR, 'gradecards');
-
-function ensureDirectoryExists(dirPath) {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
-  }
-}
-
-ensureDirectoryExists(UPLOAD_BASE_DIR);
-ensureDirectoryExists(GRADECARDS_DIR);
 
 // All marks, results, and grade card routes require authentication
 router.use(authenticateToken);
@@ -42,60 +26,13 @@ function parsePositiveInt(value) {
   return num;
 }
 
-function getInstitutionConfig() {
-  const rows = db.prepare('SELECT config_key, config_value FROM institution_config').all();
+async function getInstitutionConfig() {
+  const rows = await db.prepare('SELECT config_key, config_value FROM institution_config').all();
   const config = {};
   for (const row of rows) {
     config[row.config_key] = row.config_value;
   }
   return config;
-}
-
-function resolveLogoPath(logoValue) {
-  if (!logoValue || typeof logoValue !== 'string') return null;
-  const trimmed = logoValue.trim();
-  if (!trimmed) return null;
-
-  const noLeadingSlash = trimmed.replace(/^\/+/, '');
-  const withoutUploadsPrefix = noLeadingSlash.replace(/^uploads\/+/, '');
-
-  const candidates = [
-    path.isAbsolute(trimmed) ? trimmed : path.resolve(trimmed),
-    path.resolve(UPLOAD_BASE_DIR, withoutUploadsPrefix),
-    path.resolve(UPLOAD_BASE_DIR, noLeadingSlash),
-    path.resolve(__dirname, '..', noLeadingSlash),
-    path.resolve(__dirname, '..', '..', noLeadingSlash)
-  ];
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      const ext = path.extname(candidate).toLowerCase();
-      if (['.png', '.jpg', '.jpeg'].includes(ext)) {
-        return candidate;
-      }
-    }
-  }
-  return null;
-}
-
-function resolveGradeCardFilePath(storedPath) {
-  if (!storedPath || typeof storedPath !== 'string') return null;
-  const basename = path.basename(storedPath);
-  const candidates = [
-    path.isAbsolute(storedPath) ? storedPath : path.resolve(storedPath),
-    path.resolve(__dirname, '..', '..', storedPath),
-    path.resolve(__dirname, '..', storedPath),
-    path.join(GRADECARDS_DIR, basename),
-    path.join(__dirname, '..', 'uploads', 'gradecards', basename),
-    path.join(__dirname, '..', '..', 'uploads', 'gradecards', basename)
-  ];
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      return candidate;
-    }
-  }
-  return null;
 }
 
 function determineGrade(percentage, gradeRules) {
@@ -123,9 +60,9 @@ function determineGrade(percentage, gradeRules) {
   return { grade: lowestRule.grade, grade_point: lowestRule.grade_point };
 }
 
-function logAudit(userId, action, entityType, entityId, details, ipAddress) {
+async function logAudit(userId, action, entityType, entityId, details, ipAddress) {
   try {
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, ip_address)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(
@@ -142,7 +79,7 @@ function logAudit(userId, action, entityType, entityId, details, ipAddress) {
 }
 
 function generateGradeCardPdf({
-  filePath,
+  logo,
   gradeCardNumber,
   institutionConfig,
   student,
@@ -153,13 +90,10 @@ function generateGradeCardPdf({
 }) {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 50 });
-    const stream = fs.createWriteStream(filePath);
-
-    stream.on('finish', () => resolve(filePath));
-    stream.on('error', reject);
+    const chunks = [];
+    doc.on('data', (chunk) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
-
-    doc.pipe(stream);
 
     const pageWidth = doc.page.width;
     const leftMargin = 50;
@@ -167,13 +101,12 @@ function generateGradeCardPdf({
     const contentWidth = pageWidth - leftMargin - rightMargin;
 
     // --- HEADER WITH LOGO & INSTITUTION NAME ---
-    const logoPath = resolveLogoPath(institutionConfig.institution_logo);
     let headerTextX = leftMargin;
     let headerTextWidth = contentWidth;
 
-    if (logoPath) {
+    if (logo) {
       try {
-        doc.image(logoPath, leftMargin, 42, { fit: [58, 58] });
+        doc.image(Buffer.from(logo), leftMargin, 42, { fit: [58, 58] });
         headerTextX = leftMargin + 68;
         headerTextWidth = contentWidth - 68;
       } catch (imgErr) {
@@ -188,7 +121,7 @@ function generateGradeCardPdf({
       .fillColor('#1a202c')
       .text(institutionName.toUpperCase(), headerTextX, 46, {
         width: headerTextWidth,
-        align: logoPath ? 'left' : 'center'
+        align: logo ? 'left' : 'center'
       });
 
     const contactParts = [
@@ -204,11 +137,11 @@ function generateGradeCardPdf({
         .fillColor('#4a5568')
         .text(contactParts.join('  |  '), headerTextX, doc.y + 3, {
           width: headerTextWidth,
-          align: logoPath ? 'left' : 'center'
+          align: logo ? 'left' : 'center'
         });
     }
 
-    let y = Math.max(doc.y + 12, logoPath ? 108 : 90);
+    let y = Math.max(doc.y + 12, logo ? 108 : 90);
     doc
       .moveTo(leftMargin, y)
       .lineTo(pageWidth - rightMargin, y)
@@ -443,7 +376,7 @@ function generateGradeCardPdf({
  * Faculty submits marks for an examination and course.
  * Body: { examination_id, course_id, marks_entries: [{ student_id, marks_obtained }] }
  */
-router.post('/', requireRole('faculty', 'admin'), (req, res) => {
+router.post('/', requireRole('faculty', 'admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const examinationId = parsePositiveInt(req.body.examination_id);
@@ -459,20 +392,20 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
     }
 
     // 1. Verify examination exists
-    const examination = db.prepare('SELECT * FROM examinations WHERE id = ?').get(examinationId);
+    const examination = await db.prepare('SELECT * FROM examinations WHERE id = ?').get(examinationId);
     if (!examination) {
       return res.status(404).json({ error: 'Examination not found.' });
     }
 
     // Verify course exists
-    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
+    const course = await db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
     if (!course) {
       return res.status(404).json({ error: 'Course not found.' });
     }
 
     // 2. Verify faculty is assigned to this course
     if (req.user.role === 'faculty') {
-      const assignment = db.prepare(`
+      const assignment = await db.prepare(`
         SELECT id FROM course_faculty
         WHERE course_id = ? AND faculty_id = ? AND academic_session_id = ?
       `).get(courseId, currentUserId, examination.academic_session_id);
@@ -485,7 +418,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
     }
 
     // Determine max_marks from examination_courses or courses table
-    const examCourse = db.prepare(`
+    const examCourse = await db.prepare(`
       SELECT max_marks, passing_marks FROM examination_courses
       WHERE examination_id = ? AND course_id = ?
     `).get(examinationId, courseId);
@@ -517,24 +450,24 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
         examination_id, course_id, student_id, faculty_id,
         marks_obtained, max_marks, status, submitted_date,
         verified_by, verified_date, remarks, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'submitted', datetime('now'), NULL, NULL, ?, datetime('now'))
+      ) VALUES (?, ?, ?, ?, ?, ?, 'submitted', ecms_timestamp(), NULL, NULL, ?, ecms_timestamp())
       ON CONFLICT(examination_id, course_id, student_id) DO UPDATE SET
         faculty_id = excluded.faculty_id,
         marks_obtained = excluded.marks_obtained,
         max_marks = excluded.max_marks,
         status = 'submitted',
-        submitted_date = datetime('now'),
+        submitted_date = ecms_timestamp(),
         verified_by = NULL,
         verified_date = NULL,
         remarks = COALESCE(excluded.remarks, marks.remarks),
-        updated_at = datetime('now')
+        updated_at = ecms_timestamp()
     `);
 
     const errors = [];
     const warnings = [];
     let successCount = 0;
 
-    const submitTransaction = db.transaction((entries) => {
+    const submitTransaction = db.transaction(async (entries) => {
       for (const entry of entries) {
         const studentId = parsePositiveInt(entry?.student_id);
         const rawMarks = entry?.marks_obtained;
@@ -545,7 +478,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
           continue;
         }
 
-        const student = getStudentStmt.get(studentId);
+        const student = await getStudentStmt.get(studentId);
         if (!student) {
           errors.push({ student_id: studentId, error: 'Student not found.' });
           continue;
@@ -566,7 +499,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
         }
 
         // Check if marks are already confirmed
-        const existingMarks = getExistingMarksStmt.get(examinationId, courseId, studentId);
+        const existingMarks = await getExistingMarksStmt.get(examinationId, courseId, studentId);
         if (existingMarks && existingMarks.status === 'confirmed') {
           errors.push({
             student_id: studentId,
@@ -576,7 +509,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
         }
 
         // 3b. Check attendance (must be 'present' in attendance_records)
-        const attendance = getAttendanceStmt.get(examinationId, courseId, studentId);
+        const attendance = await getAttendanceStmt.get(examinationId, courseId, studentId);
         if (!attendance || attendance.status !== 'present') {
           errors.push({
             student_id: studentId,
@@ -588,7 +521,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
         }
 
         // 3c. Check UFM status (if confirmed UFM exists, prevent marks; if pending UFM, flag)
-        const ufmRecords = getUfmStmt.all(examinationId, courseId, studentId);
+        const ufmRecords = await getUfmStmt.all(examinationId, courseId, studentId);
         const confirmedUfm = ufmRecords.find((u) => u.status === 'confirmed');
         if (confirmedUfm) {
           errors.push({
@@ -611,7 +544,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
         }
 
         // 3d. UPSERT marks record with status='submitted'
-        upsertMarksStmt.run(
+        await upsertMarksStmt.run(
           examinationId,
           courseId,
           studentId,
@@ -624,7 +557,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
       }
     });
 
-    submitTransaction(marks_entries);
+    await submitTransaction(marks_entries);
 
     if (successCount === 0 && errors.length > 0) {
       return res.status(400).json({
@@ -635,7 +568,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
       });
     }
 
-    logAudit(
+    await logAudit(
       currentUserId,
       'MARKS_SUBMITTED',
       'marks',
@@ -663,7 +596,7 @@ router.post('/', requireRole('faculty', 'admin'), (req, res) => {
  * List marks. Faculty sees own courses, admin sees all.
  * Query params: ?examination_id, ?course_id, ?status
  */
-router.get('/', requireRole('faculty', 'admin'), (req, res) => {
+router.get('/', requireRole('faculty', 'admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const { examination_id, course_id, status } = req.query;
@@ -709,7 +642,7 @@ router.get('/', requireRole('faculty', 'admin'), (req, res) => {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const marks = db.prepare(`
+    const marks = await db.prepare(`
       SELECT
         m.*,
         (u.first_name || ' ' || u.last_name) AS student_name,
@@ -743,7 +676,7 @@ router.get('/', requireRole('faculty', 'admin'), (req, res) => {
  * Faculty (or admin) checks marks confirmation status.
  * Returns list of exam+course combos with counts: total, submitted, verified, confirmed, rejected.
  */
-router.get('/confirmation-status', requireRole('faculty', 'admin'), (req, res) => {
+router.get('/confirmation-status', requireRole('faculty', 'admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const { examination_id, course_id } = req.query;
@@ -780,7 +713,7 @@ router.get('/confirmation-status', requireRole('faculty', 'admin'), (req, res) =
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const summary = db.prepare(`
+    const summary = await db.prepare(`
       SELECT
         m.examination_id,
         e.name AS examination_name,
@@ -798,7 +731,7 @@ router.get('/confirmation-status', requireRole('faculty', 'admin'), (req, res) =
       JOIN examinations e ON m.examination_id = e.id
       JOIN courses c ON m.course_id = c.id
       ${whereClause}
-      GROUP BY m.examination_id, m.course_id
+      GROUP BY m.examination_id, m.course_id, e.id, c.id
       ORDER BY e.id DESC, c.code ASC
     `).all(...params);
 
@@ -813,7 +746,7 @@ router.get('/confirmation-status', requireRole('faculty', 'admin'), (req, res) =
  * GET /course/:examId/:courseId
  * Get all marks for a specific exam+course.
  */
-router.get('/course/:examId/:courseId', requireRole('faculty', 'admin'), (req, res) => {
+router.get('/course/:examId/:courseId', requireRole('faculty', 'admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const examId = parsePositiveInt(req.params.examId);
@@ -823,23 +756,23 @@ router.get('/course/:examId/:courseId', requireRole('faculty', 'admin'), (req, r
       return res.status(400).json({ error: 'Valid examId and courseId are required.' });
     }
 
-    const examination = db.prepare('SELECT * FROM examinations WHERE id = ?').get(examId);
+    const examination = await db.prepare('SELECT * FROM examinations WHERE id = ?').get(examId);
     if (!examination) {
       return res.status(404).json({ error: 'Examination not found.' });
     }
 
-    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
+    const course = await db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
     if (!course) {
       return res.status(404).json({ error: 'Course not found.' });
     }
 
     if (req.user.role === 'faculty') {
-      const assignment = db.prepare(`
+      const assignment = await db.prepare(`
         SELECT id FROM course_faculty
         WHERE course_id = ? AND faculty_id = ? AND academic_session_id = ?
       `).get(courseId, currentUserId, examination.academic_session_id);
 
-      const hasSubmitted = db.prepare(`
+      const hasSubmitted = await db.prepare(`
         SELECT id FROM marks
         WHERE examination_id = ? AND course_id = ? AND faculty_id = ?
         LIMIT 1
@@ -852,7 +785,7 @@ router.get('/course/:examId/:courseId', requireRole('faculty', 'admin'), (req, r
       }
     }
 
-    const marks = db.prepare(`
+    const marks = await db.prepare(`
       SELECT
         m.*,
         (u.first_name || ' ' || u.last_name) AS student_name,
@@ -901,7 +834,7 @@ router.get('/course/:examId/:courseId', requireRole('faculty', 'admin'), (req, r
  * Admin verifies or rejects a marks entry.
  * Body: { status: 'verified' | 'rejected', remarks }
  */
-router.put('/:id/verify', requireRole('admin'), (req, res) => {
+router.put('/:id/verify', requireRole('admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const marksId = parsePositiveInt(req.params.id);
@@ -915,7 +848,7 @@ router.put('/:id/verify', requireRole('admin'), (req, res) => {
       return res.status(400).json({ error: "status must be either 'verified' or 'rejected'." });
     }
 
-    const existing = db.prepare('SELECT * FROM marks WHERE id = ?').get(marksId);
+    const existing = await db.prepare('SELECT * FROM marks WHERE id = ?').get(marksId);
     if (!existing) {
       return res.status(404).json({ error: 'Marks record not found.' });
     }
@@ -930,20 +863,20 @@ router.put('/:id/verify', requireRole('admin'), (req, res) => {
 
     const nextRemarks = remarks !== undefined ? remarks : existing.remarks;
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE marks
       SET status = ?,
           verified_by = ?,
-          verified_date = datetime('now'),
+          verified_date = ecms_timestamp(),
           remarks = ?,
-          updated_at = datetime('now')
+          updated_at = ecms_timestamp()
       WHERE id = ?
     `).run(status, currentUserId, nextRemarks, marksId);
 
     if (status === 'rejected') {
-      const course = db.prepare('SELECT code, name FROM courses WHERE id = ?').get(existing.course_id);
-      const exam = db.prepare('SELECT name FROM examinations WHERE id = ?').get(existing.examination_id);
-      db.prepare(`
+      const course = await db.prepare('SELECT code, name FROM courses WHERE id = ?').get(existing.course_id);
+      const exam = await db.prepare('SELECT name FROM examinations WHERE id = ?').get(existing.examination_id);
+      await db.prepare(`
         INSERT INTO notifications (user_id, title, message, type, link)
         VALUES (?, ?, ?, 'warning', ?)
       `).run(
@@ -954,7 +887,7 @@ router.put('/:id/verify', requireRole('admin'), (req, res) => {
       );
     }
 
-    const updated = db.prepare(`
+    const updated = await db.prepare(`
       SELECT
         m.*,
         (u.first_name || ' ' || u.last_name) AS student_name,
@@ -966,7 +899,7 @@ router.put('/:id/verify', requireRole('admin'), (req, res) => {
       WHERE m.id = ?
     `).get(marksId);
 
-    logAudit(
+    await logAudit(
       currentUserId,
       `MARKS_${status.toUpperCase()}`,
       'marks',
@@ -990,7 +923,7 @@ router.put('/:id/verify', requireRole('admin'), (req, res) => {
  * Admin confirms all verified marks for an exam+course.
  * Body: { examination_id, course_id }
  */
-router.post('/confirm-bulk', requireRole('admin'), (req, res) => {
+router.post('/confirm-bulk', requireRole('admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const examinationId = parsePositiveInt(req.body.examination_id);
@@ -1000,17 +933,17 @@ router.post('/confirm-bulk', requireRole('admin'), (req, res) => {
       return res.status(400).json({ error: 'Valid examination_id and course_id are required.' });
     }
 
-    const examination = db.prepare('SELECT * FROM examinations WHERE id = ?').get(examinationId);
+    const examination = await db.prepare('SELECT * FROM examinations WHERE id = ?').get(examinationId);
     if (!examination) {
       return res.status(404).json({ error: 'Examination not found.' });
     }
 
-    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
+    const course = await db.prepare('SELECT * FROM courses WHERE id = ?').get(courseId);
     if (!course) {
       return res.status(404).json({ error: 'Course not found.' });
     }
 
-    const verifiedMarks = db.prepare(`
+    const verifiedMarks = await db.prepare(`
       SELECT id, faculty_id FROM marks
       WHERE examination_id = ? AND course_id = ? AND status = 'verified'
     `).all(examinationId, courseId);
@@ -1023,11 +956,11 @@ router.post('/confirm-bulk', requireRole('admin'), (req, res) => {
 
     const facultyIds = [...new Set(verifiedMarks.map((m) => m.faculty_id))];
 
-    const confirmTransaction = db.transaction(() => {
-      const updateResult = db.prepare(`
+    const confirmTransaction = db.transaction(async () => {
+      const updateResult = await db.prepare(`
         UPDATE marks
         SET status = 'confirmed',
-            updated_at = datetime('now')
+            updated_at = ecms_timestamp()
         WHERE examination_id = ? AND course_id = ? AND status = 'verified'
       `).run(examinationId, courseId);
 
@@ -1037,7 +970,7 @@ router.post('/confirm-bulk', requireRole('admin'), (req, res) => {
       `);
 
       for (const facultyId of facultyIds) {
-        insertNotification.run(
+        await insertNotification.run(
           facultyId,
           'Marks Confirmed',
           `Marks for ${course.code} - ${course.name} (${examination.name}) have been confirmed (${updateResult.changes} entries).`,
@@ -1048,9 +981,9 @@ router.post('/confirm-bulk', requireRole('admin'), (req, res) => {
       return updateResult.changes;
     });
 
-    const confirmedCount = confirmTransaction();
+    const confirmedCount = await confirmTransaction();
 
-    logAudit(
+    await logAudit(
       currentUserId,
       'MARKS_CONFIRMED_BULK',
       'marks',
@@ -1080,7 +1013,7 @@ router.post('/confirm-bulk', requireRole('admin'), (req, res) => {
  * Admin generates results from confirmed marks for an examination.
  * Body: { examination_id }
  */
-router.post('/generate-results', requireRole('admin'), (req, res) => {
+router.post('/generate-results', requireRole('admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const examinationId = parsePositiveInt(req.body.examination_id);
@@ -1089,13 +1022,13 @@ router.post('/generate-results', requireRole('admin'), (req, res) => {
       return res.status(400).json({ error: 'Valid examination_id is required.' });
     }
 
-    const examination = db.prepare('SELECT * FROM examinations WHERE id = ?').get(examinationId);
+    const examination = await db.prepare('SELECT * FROM examinations WHERE id = ?').get(examinationId);
     if (!examination) {
       return res.status(404).json({ error: 'Examination not found.' });
     }
 
     // 1. Get all confirmed marks for this exam
-    const confirmedMarks = db.prepare(`
+    const confirmedMarks = await db.prepare(`
       SELECT * FROM marks
       WHERE examination_id = ? AND status = 'confirmed'
     `).all(examinationId);
@@ -1107,14 +1040,14 @@ router.post('/generate-results', requireRole('admin'), (req, res) => {
     }
 
     // 2. Get default grading system and grade rules
-    let gradingSystem = db.prepare(`
+    let gradingSystem = await db.prepare(`
       SELECT * FROM grading_systems
       WHERE is_default = 1 AND is_active = 1
       ORDER BY id ASC LIMIT 1
     `).get();
 
     if (!gradingSystem) {
-      gradingSystem = db.prepare(`
+      gradingSystem = await db.prepare(`
         SELECT * FROM grading_systems
         WHERE is_active = 1
         ORDER BY id ASC LIMIT 1
@@ -1125,7 +1058,7 @@ router.post('/generate-results', requireRole('admin'), (req, res) => {
       return res.status(400).json({ error: 'No active grading system configured.' });
     }
 
-    const gradeRules = db.prepare(`
+    const gradeRules = await db.prepare(`
       SELECT * FROM grade_rules
       WHERE grading_system_id = ?
       ORDER BY min_percentage DESC
@@ -1140,7 +1073,7 @@ router.post('/generate-results', requireRole('admin'), (req, res) => {
         examination_id, student_id, course_id,
         marks_obtained, max_marks, percentage, grade, grade_point,
         status, published_date, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'generated', NULL, datetime('now'))
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'generated', NULL, ecms_timestamp())
       ON CONFLICT(examination_id, student_id, course_id) DO UPDATE SET
         marks_obtained = excluded.marks_obtained,
         max_marks = excluded.max_marks,
@@ -1149,10 +1082,10 @@ router.post('/generate-results', requireRole('admin'), (req, res) => {
         grade_point = excluded.grade_point,
         status = 'generated',
         published_date = NULL,
-        updated_at = datetime('now')
+        updated_at = ecms_timestamp()
     `);
 
-    const generateTransaction = db.transaction((marksList) => {
+    const generateTransaction = db.transaction(async (marksList) => {
       let generatedCount = 0;
 
       for (const entry of marksList) {
@@ -1167,7 +1100,7 @@ router.post('/generate-results', requireRole('admin'), (req, res) => {
         const { grade, grade_point } = determineGrade(percentage, gradeRules);
 
         // 3d. Create/update results record with status='generated'
-        upsertResultStmt.run(
+        await upsertResultStmt.run(
           examinationId,
           entry.student_id,
           entry.course_id,
@@ -1183,9 +1116,9 @@ router.post('/generate-results', requireRole('admin'), (req, res) => {
       return generatedCount;
     });
 
-    const count = generateTransaction(confirmedMarks);
+    const count = await generateTransaction(confirmedMarks);
 
-    logAudit(
+    await logAudit(
       currentUserId,
       'RESULTS_GENERATED',
       'results',
@@ -1211,7 +1144,7 @@ router.post('/generate-results', requireRole('admin'), (req, res) => {
  * Admin publishes generated results for an examination.
  * Body: { examination_id }
  */
-router.post('/publish-results', requireRole('admin'), (req, res) => {
+router.post('/publish-results', requireRole('admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const examinationId = parsePositiveInt(req.body.examination_id);
@@ -1220,12 +1153,12 @@ router.post('/publish-results', requireRole('admin'), (req, res) => {
       return res.status(400).json({ error: 'Valid examination_id is required.' });
     }
 
-    const examination = db.prepare('SELECT * FROM examinations WHERE id = ?').get(examinationId);
+    const examination = await db.prepare('SELECT * FROM examinations WHERE id = ?').get(examinationId);
     if (!examination) {
       return res.status(404).json({ error: 'Examination not found.' });
     }
 
-    const generatedStudents = db.prepare(`
+    const generatedStudents = await db.prepare(`
       SELECT DISTINCT student_id FROM results
       WHERE examination_id = ? AND status = 'generated'
     `).all(examinationId);
@@ -1236,19 +1169,19 @@ router.post('/publish-results', requireRole('admin'), (req, res) => {
       });
     }
 
-    const publishTransaction = db.transaction(() => {
-      const updateResults = db.prepare(`
+    const publishTransaction = db.transaction(async () => {
+      const updateResults = await db.prepare(`
         UPDATE results
         SET status = 'published',
-            published_date = datetime('now'),
-            updated_at = datetime('now')
+            published_date = ecms_timestamp(),
+            updated_at = ecms_timestamp()
         WHERE examination_id = ? AND status = 'generated'
       `).run(examinationId);
 
-      db.prepare(`
+      await db.prepare(`
         UPDATE examinations
         SET status = 'results_published',
-            updated_at = datetime('now')
+            updated_at = ecms_timestamp()
         WHERE id = ?
       `).run(examinationId);
 
@@ -1258,7 +1191,7 @@ router.post('/publish-results', requireRole('admin'), (req, res) => {
       `);
 
       for (const row of generatedStudents) {
-        insertNotification.run(
+        await insertNotification.run(
           row.student_id,
           'Results Published',
           `Results for ${examination.name} have been published. You can now view your results and download your grade card.`,
@@ -1269,9 +1202,9 @@ router.post('/publish-results', requireRole('admin'), (req, res) => {
       return updateResults.changes;
     });
 
-    const publishedCount = publishTransaction();
+    const publishedCount = await publishTransaction();
 
-    logAudit(
+    await logAudit(
       currentUserId,
       'RESULTS_PUBLISHED',
       'examinations',
@@ -1297,7 +1230,7 @@ router.post('/publish-results', requireRole('admin'), (req, res) => {
  * Students see their own published results; admin sees all.
  * Query params: ?examination_id, ?student_id
  */
-router.get('/results', requireRole('student', 'admin'), (req, res) => {
+router.get('/results', requireRole('student', 'admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const { examination_id, student_id } = req.query;
@@ -1328,7 +1261,7 @@ router.get('/results', requireRole('student', 'admin'), (req, res) => {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const results = db.prepare(`
+    const results = await db.prepare(`
       SELECT
         r.*,
         c.code AS course_code,
@@ -1358,19 +1291,19 @@ router.get('/results', requireRole('student', 'admin'), (req, res) => {
  * GET /results/exam/:examId
  * Get all results for an examination (admin only).
  */
-router.get('/results/exam/:examId', requireRole('admin'), (req, res) => {
+router.get('/results/exam/:examId', requireRole('admin'), async (req, res) => {
   try {
     const examId = parsePositiveInt(req.params.examId);
     if (!examId) {
       return res.status(400).json({ error: 'Valid examId is required.' });
     }
 
-    const examination = db.prepare('SELECT * FROM examinations WHERE id = ?').get(examId);
+    const examination = await db.prepare('SELECT * FROM examinations WHERE id = ?').get(examId);
     if (!examination) {
       return res.status(404).json({ error: 'Examination not found.' });
     }
 
-    const results = db.prepare(`
+    const results = await db.prepare(`
       SELECT
         r.*,
         c.code AS course_code,
@@ -1431,7 +1364,7 @@ router.post('/grade-card/generate', requireRole('student', 'admin'), async (req,
       }
     }
 
-    const examination = db.prepare(`
+    const examination = await db.prepare(`
       SELECT
         e.*,
         et.name AS exam_type_name,
@@ -1451,7 +1384,7 @@ router.post('/grade-card/generate', requireRole('student', 'admin'), async (req,
       return res.status(404).json({ error: 'Examination not found.' });
     }
 
-    const student = db.prepare(`
+    const student = await db.prepare(`
       SELECT
         u.id,
         u.user_id,
@@ -1474,7 +1407,7 @@ router.post('/grade-card/generate', requireRole('student', 'admin'), async (req,
     }
 
     // 1. Get published results for this student+exam
-    const publishedResults = db.prepare(`
+    const publishedResults = await db.prepare(`
       SELECT
         r.*,
         c.code AS course_code,
@@ -1547,26 +1480,23 @@ router.post('/grade-card/generate', requireRole('student', 'admin'), async (req,
     };
 
     // Preserve existing grade_card_number if regenerating
-    const existingCard = db.prepare(`
+    const existingCard = await db.prepare(`
       SELECT * FROM grade_cards
       WHERE student_id = ? AND examination_id = ?
     `).get(targetStudentId, examinationId);
 
     const gradeCardNumber = existingCard
       ? existingCard.grade_card_number
-      : `GC-${examinationId}-${targetStudentId}-${Date.now()}`;
+      : `GC-${examinationId}-${targetStudentId}`;
 
-    ensureDirectoryExists(GRADECARDS_DIR);
-    const fileName = `grade_card_${examinationId}_${targetStudentId}_${Date.now()}.pdf`;
-    const filePath = path.join(GRADECARDS_DIR, fileName);
-    const storedPath = path.join('uploads', 'gradecards', fileName);
-
-    const institutionConfig = getInstitutionConfig();
+    const storedPath = `gradecards/${examinationId}/${targetStudentId}`;
+    const institutionConfig = await getInstitutionConfig();
+    const logo = institutionConfig.institution_logo === '/api/logo'
+      ? await loadFile('logos/institution')
+      : null;
     const issueDate = new Date().toISOString().split('T')[0];
-
-    // 3 & 4. Generate PDF and save to uploads/gradecards/
-    await generateGradeCardPdf({
-      filePath,
+    const pdf = await generateGradeCardPdf({
+      logo: logo && ['image/png', 'image/jpeg'].includes(logo.content_type) ? logo.content : null,
       gradeCardNumber,
       institutionConfig,
       student,
@@ -1576,34 +1506,23 @@ router.post('/grade-card/generate', requireRole('student', 'admin'), async (req,
       issueDate
     });
 
-    // Clean up previous PDF file if regenerating
-    if (existingCard && existingCard.pdf_path) {
-      const oldFile = resolveGradeCardFilePath(existingCard.pdf_path);
-      if (oldFile && oldFile !== filePath && fs.existsSync(oldFile)) {
-        try {
-          fs.unlinkSync(oldFile);
-        } catch (unlinkErr) {
-          console.error('Failed to remove old grade card PDF:', unlinkErr.message);
-        }
-      }
-    }
-
     // 5 & 6. Create/update grade_cards record and create notification
-    const cardRecord = db.transaction(() => {
-      db.prepare(`
+    const cardRecord = await db.transaction(async () => {
+      await saveFile(storedPath, pdf, 'application/pdf', gradeCardNumber + '.pdf');
+      await db.prepare(`
         INSERT INTO grade_cards (grade_card_number, student_id, examination_id, pdf_path, generated_date)
-        VALUES (?, ?, ?, ?, datetime('now'))
+        VALUES (?, ?, ?, ?, ecms_timestamp())
         ON CONFLICT(student_id, examination_id) DO UPDATE SET
           pdf_path = excluded.pdf_path,
-          generated_date = datetime('now')
+          generated_date = ecms_timestamp()
       `).run(gradeCardNumber, targetStudentId, examinationId, storedPath);
 
-      const savedCard = db.prepare(`
+      const savedCard = await db.prepare(`
         SELECT * FROM grade_cards
         WHERE student_id = ? AND examination_id = ?
       `).get(targetStudentId, examinationId);
 
-      db.prepare(`
+      await db.prepare(`
         INSERT INTO notifications (user_id, title, message, type, link)
         VALUES (?, ?, ?, 'success', ?)
       `).run(
@@ -1616,7 +1535,7 @@ router.post('/grade-card/generate', requireRole('student', 'admin'), async (req,
       return savedCard;
     })();
 
-    logAudit(
+    await logAudit(
       currentUserId,
       'GRADE_CARD_GENERATED',
       'grade_cards',
@@ -1639,7 +1558,7 @@ router.post('/grade-card/generate', requireRole('student', 'admin'), async (req,
  * GET /grade-card/:id/download
  * Download grade card PDF. Student can only download own.
  */
-router.get('/grade-card/:id/download', requireRole('student', 'admin'), (req, res) => {
+router.get('/grade-card/:id/download', requireRole('student', 'admin'), async (req, res) => {
   try {
     const currentUserId = getCurrentUserId(req);
     const gradeCardId = parsePositiveInt(req.params.id);
@@ -1648,7 +1567,7 @@ router.get('/grade-card/:id/download', requireRole('student', 'admin'), (req, re
       return res.status(400).json({ error: 'Valid grade card id is required.' });
     }
 
-    const gradeCard = db.prepare('SELECT * FROM grade_cards WHERE id = ?').get(gradeCardId);
+    const gradeCard = await db.prepare('SELECT * FROM grade_cards WHERE id = ?').get(gradeCardId);
     if (!gradeCard) {
       return res.status(404).json({ error: 'Grade card not found.' });
     }
@@ -1657,18 +1576,9 @@ router.get('/grade-card/:id/download', requireRole('student', 'admin'), (req, re
       return res.status(403).json({ error: 'Access denied. You can only download your own grade card.' });
     }
 
-    const resolvedPath = resolveGradeCardFilePath(gradeCard.pdf_path);
-    if (!resolvedPath) {
-      return res.status(404).json({ error: 'Grade card PDF file not found on server.' });
-    }
-
-    const downloadFilename = `${gradeCard.grade_card_number}.pdf`;
-    return res.download(resolvedPath, downloadFilename, (err) => {
-      if (err && !res.headersSent) {
-        console.error('Error streaming grade card PDF:', err);
-        res.status(500).json({ error: 'Failed to download grade card.' });
-      }
-    });
+    const file = gradeCard.pdf_path && await loadFile(gradeCard.pdf_path);
+    if (!file) return res.status(404).json({ error: 'Grade card PDF file not found.' });
+    return sendFile(res, file);
   } catch (err) {
     console.error('Error downloading grade card:', err);
     return res.status(500).json({ error: 'Failed to download grade card.' });

@@ -1,9 +1,9 @@
 const express = require('express');
 const path = require('path');
-const fs = require('fs');
 const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const db = require('../db');
+const { MAX_FILE_SIZE, saveFile } = require('../files');
 const { authenticateToken, authorizeRoles } = require('../middleware/auth');
 
 const router = express.Router();
@@ -16,15 +16,6 @@ router.use(authorizeRoles('admin'));
 // FILE UPLOAD CONFIGURATION (INSTITUTION LOGO)
 // =====================================================
 
-const uploadBaseDir = process.env.UPLOAD_DIR
-  ? path.resolve(process.env.UPLOAD_DIR)
-  : path.join(__dirname, '..', 'uploads');
-const logoUploadDir = path.join(uploadBaseDir, 'logos');
-
-if (!fs.existsSync(logoUploadDir)) {
-  fs.mkdirSync(logoUploadDir, { recursive: true });
-}
-
 const allowedLogoMimeTypes = new Set([
   'image/jpeg',
   'image/png',
@@ -35,26 +26,9 @@ const allowedLogoMimeTypes = new Set([
 
 const allowedLogoExtensions = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg']);
 
-const logoStorage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    if (!fs.existsSync(logoUploadDir)) {
-      fs.mkdirSync(logoUploadDir, { recursive: true });
-    }
-    cb(null, logoUploadDir);
-  },
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    const safeExt = allowedLogoExtensions.has(ext) ? ext : '.png';
-    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    cb(null, `institution-logo-${uniqueSuffix}${safeExt}`);
-  },
-});
-
-const maxFileSize = parseInt(process.env.MAX_FILE_SIZE, 10) || 10 * 1024 * 1024;
-
 const logoUpload = multer({
-  storage: logoStorage,
-  limits: { fileSize: maxFileSize },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_FILE_SIZE },
   fileFilter: (req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
     if (!allowedLogoMimeTypes.has(file.mimetype) || !allowedLogoExtensions.has(ext)) {
@@ -74,7 +48,7 @@ function handleLogoUpload(req, res, next) {
     if (err) {
       if (err instanceof multer.MulterError) {
         if (err.code === 'LIMIT_FILE_SIZE') {
-          return res.status(400).json({ error: `File too large. Maximum size is ${Math.round(maxFileSize / (1024 * 1024))}MB.` });
+          return res.status(400).json({ error: `File too large. Maximum size is ${Math.round(MAX_FILE_SIZE / (1024 * 1024))}MB.` });
         }
         return res.status(400).json({ error: err.message });
       }
@@ -123,7 +97,7 @@ function toBooleanInt(value, defaultValue = 0) {
   return defaultValue;
 }
 
-function logAudit(req, action, entityType, entityId = null, details = null) {
+async function logAudit(req, action, entityType, entityId = null, details = null) {
   try {
     const serializedDetails =
       details === null || details === undefined
@@ -132,7 +106,7 @@ function logAudit(req, action, entityType, entityId = null, details = null) {
         ? details
         : JSON.stringify(details);
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, ip_address)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(
@@ -151,13 +125,13 @@ function logAudit(req, action, entityType, entityId = null, details = null) {
 function handleRouteError(res, err, fallbackMessage = 'Internal server error') {
   console.error(fallbackMessage, err);
   if (err && typeof err.code === 'string') {
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+    if (err.code === '23505') {
       return res.status(409).json({ error: 'A record with these unique details already exists.' });
     }
-    if (err.code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
+    if (err.code === '23503') {
       return res.status(400).json({ error: 'Referenced record does not exist.' });
     }
-    if (err.code === 'SQLITE_CONSTRAINT_CHECK' || err.code === 'SQLITE_CONSTRAINT_NOTNULL') {
+    if (err.code === '23514' || err.code === '23502') {
       return res.status(400).json({ error: 'Invalid or missing required field values.' });
     }
   }
@@ -168,49 +142,49 @@ function handleRouteError(res, err, fallbackMessage = 'Internal server error') {
 // 1. DASHBOARD
 // =====================================================
 
-router.get('/dashboard', (req, res) => {
+router.get('/dashboard', async (req, res) => {
   try {
-    const totalStudents = db
+    const totalStudents = (await db
       .prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'student' AND is_active = 1")
-      .get().count;
+      .get()).count;
 
-    const totalFaculty = db
+    const totalFaculty = (await db
       .prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'faculty' AND is_active = 1")
-      .get().count;
+      .get()).count;
 
-    const totalExams = db
+    const totalExams = (await db
       .prepare('SELECT COUNT(*) AS count FROM examinations WHERE is_active = 1')
-      .get().count;
+      .get()).count;
 
-    const activeRegistrations = db
+    const activeRegistrations = (await db
       .prepare("SELECT COUNT(*) AS count FROM exam_registrations WHERE registration_status IN ('pending', 'confirmed')")
-      .get().count;
+      .get()).count;
 
-    const pendingPayments = db
+    const pendingPayments = (await db
       .prepare("SELECT COUNT(*) AS count FROM exam_registrations WHERE payment_status IN ('pending', 'processing') AND registration_status != 'cancelled'")
-      .get().count;
+      .get()).count;
 
-    const upcomingExams = db
+    const upcomingExams = (await db
       .prepare(`
         SELECT COUNT(*) AS count
         FROM examinations
         WHERE is_active = 1
           AND status NOT IN ('completed', 'results_published')
-          AND (start_date IS NULL OR date(start_date) >= date('now'))
+          AND (start_date IS NULL OR date(start_date) >= CURRENT_DATE)
       `)
-      .get().count;
+      .get()).count;
 
-    const pendingScrutiny = db
+    const pendingScrutiny = (await db
       .prepare("SELECT COUNT(*) AS count FROM question_papers WHERE status IN ('submitted', 'under_review')")
-      .get().count;
+      .get()).count;
 
-    const pendingMarksConfirmation = db
+    const pendingMarksConfirmation = (await db
       .prepare("SELECT COUNT(*) AS count FROM marks WHERE status IN ('submitted', 'verified')")
-      .get().count;
+      .get()).count;
 
-    const publishedResults = db
+    const publishedResults = (await db
       .prepare("SELECT COUNT(*) AS count FROM results WHERE status = 'published'")
-      .get().count;
+      .get()).count;
 
     res.json({
       total_students: totalStudents,
@@ -232,7 +206,7 @@ router.get('/dashboard', (req, res) => {
 // 2. DEPARTMENTS
 // =====================================================
 
-router.get('/departments', (req, res) => {
+router.get('/departments', async (req, res) => {
   try {
     const { is_active } = req.query;
     const conditions = [];
@@ -244,7 +218,7 @@ router.get('/departments', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const departments = db
+    const departments = await db
       .prepare(`
         SELECT d.*,
                TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')) AS head_faculty_name
@@ -261,7 +235,7 @@ router.get('/departments', (req, res) => {
   }
 });
 
-router.post('/departments', (req, res) => {
+router.post('/departments', async (req, res) => {
   try {
     const { name, code, description, head_faculty_id } = req.body;
 
@@ -275,7 +249,7 @@ router.post('/departments', (req, res) => {
       if (!headFacultyId) {
         return res.status(400).json({ error: 'Invalid head_faculty_id.' });
       }
-      const faculty = db
+      const faculty = await db
         .prepare("SELECT id FROM users WHERE id = ? AND role = 'faculty' AND is_active = 1")
         .get(headFacultyId);
       if (!faculty) {
@@ -283,10 +257,10 @@ router.post('/departments', (req, res) => {
       }
     }
 
-    const result = db
+    const result = await db
       .prepare(`
         INSERT INTO departments (name, code, description, head_faculty_id)
-        VALUES (?, ?, ?, ?)
+        VALUES (?, ?, ?, ?) RETURNING id
       `)
       .run(
         name.trim(),
@@ -295,11 +269,11 @@ router.post('/departments', (req, res) => {
         headFacultyId
       );
 
-    const department = db
+    const department = await db
       .prepare('SELECT * FROM departments WHERE id = ?')
-      .get(result.lastInsertRowid);
+      .get(result.insertedId);
 
-    logAudit(req, 'CREATE_DEPARTMENT', 'department', department.id, {
+    await logAudit(req, 'CREATE_DEPARTMENT', 'department', department.id, {
       name: department.name,
       code: department.code,
     });
@@ -310,14 +284,14 @@ router.post('/departments', (req, res) => {
   }
 });
 
-router.put('/departments/:id', (req, res) => {
+router.put('/departments/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid department ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Department not found.' });
     }
@@ -340,7 +314,7 @@ router.put('/departments/:id', (req, res) => {
         if (!headFacultyId) {
           return res.status(400).json({ error: 'Invalid head_faculty_id.' });
         }
-        const faculty = db
+        const faculty = await db
           .prepare("SELECT id FROM users WHERE id = ? AND role = 'faculty'")
           .get(headFacultyId);
         if (!faculty) {
@@ -349,7 +323,7 @@ router.put('/departments/:id', (req, res) => {
       }
     }
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE departments
       SET name = ?, code = ?, description = ?, head_faculty_id = ?, is_active = ?
       WHERE id = ?
@@ -362,9 +336,9 @@ router.put('/departments/:id', (req, res) => {
       id
     );
 
-    const department = db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
+    const department = await db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
 
-    logAudit(req, 'UPDATE_DEPARTMENT', 'department', id, {
+    await logAudit(req, 'UPDATE_DEPARTMENT', 'department', id, {
       name: department.name,
       code: department.code,
       is_active: department.is_active,
@@ -376,22 +350,22 @@ router.put('/departments/:id', (req, res) => {
   }
 });
 
-router.delete('/departments/:id', (req, res) => {
+router.delete('/departments/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid department ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Department not found.' });
     }
 
-    db.prepare('UPDATE departments SET is_active = 0 WHERE id = ?').run(id);
-    const department = db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
+    await db.prepare('UPDATE departments SET is_active = 0 WHERE id = ?').run(id);
+    const department = await db.prepare('SELECT * FROM departments WHERE id = ?').get(id);
 
-    logAudit(req, 'DELETE_DEPARTMENT', 'department', id, { name: existing.name });
+    await logAudit(req, 'DELETE_DEPARTMENT', 'department', id, { name: existing.name });
 
     res.json({ message: 'Department deactivated successfully', department });
   } catch (err) {
@@ -403,9 +377,9 @@ router.delete('/departments/:id', (req, res) => {
 // 3. ACADEMIC SESSIONS
 // =====================================================
 
-router.get('/academic-sessions', (req, res) => {
+router.get('/academic-sessions', async (req, res) => {
   try {
-    const sessions = db
+    const sessions = await db
       .prepare(`
         SELECT *
         FROM academic_sessions
@@ -419,7 +393,7 @@ router.get('/academic-sessions', (req, res) => {
   }
 });
 
-router.post('/academic-sessions', (req, res) => {
+router.post('/academic-sessions', async (req, res) => {
   try {
     const { name, start_date, end_date, is_current } = req.body;
 
@@ -433,23 +407,23 @@ router.post('/academic-sessions', (req, res) => {
 
     const setCurrent = toBooleanInt(is_current, 0);
 
-    const createTx = db.transaction(() => {
+    const createTx = db.transaction(async () => {
       if (setCurrent === 1) {
-        db.prepare('UPDATE academic_sessions SET is_current = 0').run();
+        await db.prepare('UPDATE academic_sessions SET is_current = 0').run();
       }
-      const result = db
+      const result = await db
         .prepare(`
           INSERT INTO academic_sessions (name, start_date, end_date, is_current)
-          VALUES (?, ?, ?, ?)
+          VALUES (?, ?, ?, ?) RETURNING id
         `)
         .run(name.trim(), start_date.trim(), end_date.trim(), setCurrent);
 
-      return db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(result.lastInsertRowid);
+      return await db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(result.insertedId);
     });
 
-    const session = createTx();
+    const session = await createTx();
 
-    logAudit(req, 'CREATE_ACADEMIC_SESSION', 'academic_session', session.id, {
+    await logAudit(req, 'CREATE_ACADEMIC_SESSION', 'academic_session', session.id, {
       name: session.name,
       is_current: session.is_current,
     });
@@ -460,14 +434,14 @@ router.post('/academic-sessions', (req, res) => {
   }
 });
 
-router.put('/academic-sessions/:id', (req, res) => {
+router.put('/academic-sessions/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid academic session ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Academic session not found.' });
     }
@@ -497,11 +471,11 @@ router.put('/academic-sessions/:id', (req, res) => {
       nextIsCurrent = 0;
     }
 
-    const updateTx = db.transaction(() => {
+    const updateTx = db.transaction(async () => {
       if (nextIsCurrent === 1) {
-        db.prepare('UPDATE academic_sessions SET is_current = 0 WHERE id != ?').run(id);
+        await db.prepare('UPDATE academic_sessions SET is_current = 0 WHERE id != ?').run(id);
       }
-      db.prepare(`
+      await db.prepare(`
         UPDATE academic_sessions
         SET name = ?, start_date = ?, end_date = ?, is_current = ?, is_active = ?
         WHERE id = ?
@@ -514,12 +488,12 @@ router.put('/academic-sessions/:id', (req, res) => {
         id
       );
 
-      return db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(id);
+      return await db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(id);
     });
 
-    const session = updateTx();
+    const session = await updateTx();
 
-    logAudit(req, 'UPDATE_ACADEMIC_SESSION', 'academic_session', id, {
+    await logAudit(req, 'UPDATE_ACADEMIC_SESSION', 'academic_session', id, {
       name: session.name,
       is_current: session.is_current,
       is_active: session.is_active,
@@ -531,22 +505,22 @@ router.put('/academic-sessions/:id', (req, res) => {
   }
 });
 
-router.delete('/academic-sessions/:id', (req, res) => {
+router.delete('/academic-sessions/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid academic session ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Academic session not found.' });
     }
 
-    db.prepare('UPDATE academic_sessions SET is_active = 0, is_current = 0 WHERE id = ?').run(id);
-    const session = db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(id);
+    await db.prepare('UPDATE academic_sessions SET is_active = 0, is_current = 0 WHERE id = ?').run(id);
+    const session = await db.prepare('SELECT * FROM academic_sessions WHERE id = ?').get(id);
 
-    logAudit(req, 'DELETE_ACADEMIC_SESSION', 'academic_session', id, { name: existing.name });
+    await logAudit(req, 'DELETE_ACADEMIC_SESSION', 'academic_session', id, { name: existing.name });
 
     res.json({ message: 'Academic session deactivated successfully', academic_session: session });
   } catch (err) {
@@ -558,7 +532,7 @@ router.delete('/academic-sessions/:id', (req, res) => {
 // 4. SEMESTERS
 // =====================================================
 
-router.get('/semesters', (req, res) => {
+router.get('/semesters', async (req, res) => {
   try {
     const { academic_session_id } = req.query;
     const conditions = [];
@@ -574,7 +548,7 @@ router.get('/semesters', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const semesters = db
+    const semesters = await db
       .prepare(`
         SELECT sem.*,
                s.name AS academic_session_name,
@@ -594,7 +568,7 @@ router.get('/semesters', (req, res) => {
   }
 });
 
-router.post('/semesters', (req, res) => {
+router.post('/semesters', async (req, res) => {
   try {
     const { name, number, academic_session_id, start_date, end_date } = req.body;
 
@@ -612,7 +586,7 @@ router.post('/semesters', (req, res) => {
       return res.status(400).json({ error: 'Valid academic_session_id is required.' });
     }
 
-    const sessionExists = db.prepare('SELECT id FROM academic_sessions WHERE id = ?').get(sessionId);
+    const sessionExists = await db.prepare('SELECT id FROM academic_sessions WHERE id = ?').get(sessionId);
     if (!sessionExists) {
       return res.status(400).json({ error: 'Academic session does not exist.' });
     }
@@ -627,10 +601,10 @@ router.post('/semesters', (req, res) => {
       return res.status(400).json({ error: 'start_date cannot be later than end_date.' });
     }
 
-    const result = db
+    const result = await db
       .prepare(`
         INSERT INTO semesters (name, number, academic_session_id, start_date, end_date)
-        VALUES (?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?) RETURNING id
       `)
       .run(
         name.trim(),
@@ -640,16 +614,16 @@ router.post('/semesters', (req, res) => {
         isNonEmptyString(end_date) ? end_date.trim() : null
       );
 
-    const semester = db
+    const semester = await db
       .prepare(`
         SELECT sem.*, s.name AS academic_session_name
         FROM semesters sem
         INNER JOIN academic_sessions s ON sem.academic_session_id = s.id
         WHERE sem.id = ?
       `)
-      .get(result.lastInsertRowid);
+      .get(result.insertedId);
 
-    logAudit(req, 'CREATE_SEMESTER', 'semester', semester.id, {
+    await logAudit(req, 'CREATE_SEMESTER', 'semester', semester.id, {
       name: semester.name,
       number: semester.number,
       academic_session_id: semester.academic_session_id,
@@ -661,14 +635,14 @@ router.post('/semesters', (req, res) => {
   }
 });
 
-router.put('/semesters/:id', (req, res) => {
+router.put('/semesters/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid semester ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM semesters WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM semesters WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Semester not found.' });
     }
@@ -693,7 +667,7 @@ router.put('/semesters/:id', (req, res) => {
       if (!sessionId) {
         return res.status(400).json({ error: 'Invalid academic_session_id.' });
       }
-      const sessionExists = db.prepare('SELECT id FROM academic_sessions WHERE id = ?').get(sessionId);
+      const sessionExists = await db.prepare('SELECT id FROM academic_sessions WHERE id = ?').get(sessionId);
       if (!sessionExists) {
         return res.status(400).json({ error: 'Academic session does not exist.' });
       }
@@ -715,7 +689,7 @@ router.put('/semesters/:id', (req, res) => {
       return res.status(400).json({ error: 'start_date cannot be later than end_date.' });
     }
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE semesters
       SET name = ?, number = ?, academic_session_id = ?, start_date = ?, end_date = ?, is_active = ?
       WHERE id = ?
@@ -729,7 +703,7 @@ router.put('/semesters/:id', (req, res) => {
       id
     );
 
-    const semester = db
+    const semester = await db
       .prepare(`
         SELECT sem.*, s.name AS academic_session_name
         FROM semesters sem
@@ -738,7 +712,7 @@ router.put('/semesters/:id', (req, res) => {
       `)
       .get(id);
 
-    logAudit(req, 'UPDATE_SEMESTER', 'semester', id, {
+    await logAudit(req, 'UPDATE_SEMESTER', 'semester', id, {
       name: semester.name,
       number: semester.number,
       is_active: semester.is_active,
@@ -754,7 +728,7 @@ router.put('/semesters/:id', (req, res) => {
 // 5. COURSES
 // =====================================================
 
-router.get('/courses', (req, res) => {
+router.get('/courses', async (req, res) => {
   try {
     const { department_id, semester_number, is_active } = req.query;
     const conditions = [];
@@ -784,7 +758,7 @@ router.get('/courses', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const courses = db
+    const courses = await db
       .prepare(`
         SELECT c.*,
                d.name AS department_name,
@@ -802,7 +776,7 @@ router.get('/courses', (req, res) => {
   }
 });
 
-router.post('/courses', (req, res) => {
+router.post('/courses', async (req, res) => {
   try {
     const { code, name, department_id, semester_number, credits, max_marks, passing_marks } = req.body;
 
@@ -816,7 +790,7 @@ router.post('/courses', (req, res) => {
       if (!departmentId) {
         return res.status(400).json({ error: 'Invalid department_id.' });
       }
-      const dept = db.prepare('SELECT id FROM departments WHERE id = ?').get(departmentId);
+      const dept = await db.prepare('SELECT id FROM departments WHERE id = ?').get(departmentId);
       if (!dept) {
         return res.status(400).json({ error: 'Department does not exist.' });
       }
@@ -844,10 +818,10 @@ router.post('/courses', (req, res) => {
       return res.status(400).json({ error: 'passing_marks must be between 0 and max_marks.' });
     }
 
-    const result = db
+    const result = await db
       .prepare(`
         INSERT INTO courses (code, name, department_id, semester_number, credits, max_marks, passing_marks)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
       `)
       .run(
         code.trim().toUpperCase(),
@@ -859,16 +833,16 @@ router.post('/courses', (req, res) => {
         parsedPassingMarks
       );
 
-    const course = db
+    const course = await db
       .prepare(`
         SELECT c.*, d.name AS department_name, d.code AS department_code
         FROM courses c
         LEFT JOIN departments d ON c.department_id = d.id
         WHERE c.id = ?
       `)
-      .get(result.lastInsertRowid);
+      .get(result.insertedId);
 
-    logAudit(req, 'CREATE_COURSE', 'course', course.id, {
+    await logAudit(req, 'CREATE_COURSE', 'course', course.id, {
       code: course.code,
       name: course.name,
     });
@@ -879,14 +853,14 @@ router.post('/courses', (req, res) => {
   }
 });
 
-router.put('/courses/:id', (req, res) => {
+router.put('/courses/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid course ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM courses WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM courses WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Course not found.' });
     }
@@ -909,7 +883,7 @@ router.put('/courses/:id', (req, res) => {
         if (!departmentId) {
           return res.status(400).json({ error: 'Invalid department_id.' });
         }
-        const dept = db.prepare('SELECT id FROM departments WHERE id = ?').get(departmentId);
+        const dept = await db.prepare('SELECT id FROM departments WHERE id = ?').get(departmentId);
         if (!dept) {
           return res.status(400).json({ error: 'Department does not exist.' });
         }
@@ -942,7 +916,7 @@ router.put('/courses/:id', (req, res) => {
       return res.status(400).json({ error: 'passing_marks must be between 0 and max_marks.' });
     }
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE courses
       SET code = ?, name = ?, department_id = ?, semester_number = ?, credits = ?, max_marks = ?, passing_marks = ?, is_active = ?
       WHERE id = ?
@@ -958,7 +932,7 @@ router.put('/courses/:id', (req, res) => {
       id
     );
 
-    const course = db
+    const course = await db
       .prepare(`
         SELECT c.*, d.name AS department_name, d.code AS department_code
         FROM courses c
@@ -967,7 +941,7 @@ router.put('/courses/:id', (req, res) => {
       `)
       .get(id);
 
-    logAudit(req, 'UPDATE_COURSE', 'course', id, {
+    await logAudit(req, 'UPDATE_COURSE', 'course', id, {
       code: course.code,
       name: course.name,
       is_active: course.is_active,
@@ -979,22 +953,22 @@ router.put('/courses/:id', (req, res) => {
   }
 });
 
-router.delete('/courses/:id', (req, res) => {
+router.delete('/courses/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid course ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM courses WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM courses WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Course not found.' });
     }
 
-    db.prepare('UPDATE courses SET is_active = 0 WHERE id = ?').run(id);
-    const course = db.prepare('SELECT * FROM courses WHERE id = ?').get(id);
+    await db.prepare('UPDATE courses SET is_active = 0 WHERE id = ?').run(id);
+    const course = await db.prepare('SELECT * FROM courses WHERE id = ?').get(id);
 
-    logAudit(req, 'DELETE_COURSE', 'course', id, { code: existing.code });
+    await logAudit(req, 'DELETE_COURSE', 'course', id, { code: existing.code });
 
     res.json({ message: 'Course deactivated successfully', course });
   } catch (err) {
@@ -1006,7 +980,7 @@ router.delete('/courses/:id', (req, res) => {
 // 6. COURSE-FACULTY ASSIGNMENT
 // =====================================================
 
-router.get('/course-faculty', (req, res) => {
+router.get('/course-faculty', async (req, res) => {
   try {
     const { course_id, faculty_id, academic_session_id } = req.query;
     const conditions = [];
@@ -1032,7 +1006,7 @@ router.get('/course-faculty', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const assignments = db
+    const assignments = await db
       .prepare(`
         SELECT cf.*,
                c.code AS course_code,
@@ -1063,7 +1037,7 @@ router.get('/course-faculty', (req, res) => {
   }
 });
 
-router.post('/course-faculty', (req, res) => {
+router.post('/course-faculty', async (req, res) => {
   try {
     const courseId = parseId(req.body.course_id);
     const facultyId = parseId(req.body.faculty_id);
@@ -1075,33 +1049,33 @@ router.post('/course-faculty', (req, res) => {
       });
     }
 
-    const course = db.prepare('SELECT id, code, name FROM courses WHERE id = ? AND is_active = 1').get(courseId);
+    const course = await db.prepare('SELECT id, code, name FROM courses WHERE id = ? AND is_active = 1').get(courseId);
     if (!course) {
       return res.status(400).json({ error: 'Course does not exist or is inactive.' });
     }
 
-    const faculty = db
+    const faculty = await db
       .prepare("SELECT id, email FROM users WHERE id = ? AND role = 'faculty' AND is_active = 1")
       .get(facultyId);
     if (!faculty) {
       return res.status(400).json({ error: 'Faculty user does not exist or is inactive.' });
     }
 
-    const session = db
+    const session = await db
       .prepare('SELECT id, name FROM academic_sessions WHERE id = ? AND is_active = 1')
       .get(sessionId);
     if (!session) {
       return res.status(400).json({ error: 'Academic session does not exist or is inactive.' });
     }
 
-    const result = db
+    const result = await db
       .prepare(`
         INSERT INTO course_faculty (course_id, faculty_id, academic_session_id)
-        VALUES (?, ?, ?)
+        VALUES (?, ?, ?) RETURNING id
       `)
       .run(courseId, facultyId, sessionId);
 
-    const assignment = db
+    const assignment = await db
       .prepare(`
         SELECT cf.*,
                c.code AS course_code,
@@ -1117,9 +1091,9 @@ router.post('/course-faculty', (req, res) => {
         INNER JOIN academic_sessions s ON cf.academic_session_id = s.id
         WHERE cf.id = ?
       `)
-      .get(result.lastInsertRowid);
+      .get(result.insertedId);
 
-    logAudit(req, 'ASSIGN_COURSE_FACULTY', 'course_faculty', assignment.id, {
+    await logAudit(req, 'ASSIGN_COURSE_FACULTY', 'course_faculty', assignment.id, {
       course_id: courseId,
       faculty_id: facultyId,
       academic_session_id: sessionId,
@@ -1131,21 +1105,21 @@ router.post('/course-faculty', (req, res) => {
   }
 });
 
-router.delete('/course-faculty/:id', (req, res) => {
+router.delete('/course-faculty/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid assignment ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM course_faculty WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM course_faculty WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Course-faculty assignment not found.' });
     }
 
-    db.prepare('DELETE FROM course_faculty WHERE id = ?').run(id);
+    await db.prepare('DELETE FROM course_faculty WHERE id = ?').run(id);
 
-    logAudit(req, 'REMOVE_COURSE_FACULTY', 'course_faculty', id, existing);
+    await logAudit(req, 'REMOVE_COURSE_FACULTY', 'course_faculty', id, existing);
 
     res.json({ message: 'Course-faculty assignment removed successfully' });
   } catch (err) {
@@ -1157,7 +1131,7 @@ router.delete('/course-faculty/:id', (req, res) => {
 // 7. HALLS
 // =====================================================
 
-router.get('/halls', (req, res) => {
+router.get('/halls', async (req, res) => {
   try {
     const { is_active } = req.query;
     const conditions = [];
@@ -1169,7 +1143,7 @@ router.get('/halls', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const halls = db.prepare(`SELECT * FROM halls ${whereClause} ORDER BY name ASC`).all(...params);
+    const halls = await db.prepare(`SELECT * FROM halls ${whereClause} ORDER BY name ASC`).all(...params);
 
     res.json({ halls });
   } catch (err) {
@@ -1177,7 +1151,7 @@ router.get('/halls', (req, res) => {
   }
 });
 
-router.post('/halls', (req, res) => {
+router.post('/halls', async (req, res) => {
   try {
     const { name, code, building, floor, capacity } = req.body;
 
@@ -1190,10 +1164,10 @@ router.post('/halls', (req, res) => {
       return res.status(400).json({ error: 'Hall capacity must be a non-negative integer.' });
     }
 
-    const result = db
+    const result = await db
       .prepare(`
         INSERT INTO halls (name, code, building, floor, capacity)
-        VALUES (?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?) RETURNING id
       `)
       .run(
         name.trim(),
@@ -1203,9 +1177,9 @@ router.post('/halls', (req, res) => {
         parsedCapacity
       );
 
-    const hall = db.prepare('SELECT * FROM halls WHERE id = ?').get(result.lastInsertRowid);
+    const hall = await db.prepare('SELECT * FROM halls WHERE id = ?').get(result.insertedId);
 
-    logAudit(req, 'CREATE_HALL', 'hall', hall.id, { name: hall.name, code: hall.code });
+    await logAudit(req, 'CREATE_HALL', 'hall', hall.id, { name: hall.name, code: hall.code });
 
     res.status(201).json({ message: 'Hall created successfully', hall });
   } catch (err) {
@@ -1213,14 +1187,14 @@ router.post('/halls', (req, res) => {
   }
 });
 
-router.put('/halls/:id', (req, res) => {
+router.put('/halls/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid hall ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM halls WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM halls WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Hall not found.' });
     }
@@ -1246,7 +1220,7 @@ router.put('/halls/:id', (req, res) => {
           : String(floor).trim()
         : existing.floor;
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE halls
       SET name = ?, code = ?, building = ?, floor = ?, capacity = ?, is_active = ?
       WHERE id = ?
@@ -1260,9 +1234,9 @@ router.put('/halls/:id', (req, res) => {
       id
     );
 
-    const hall = db.prepare('SELECT * FROM halls WHERE id = ?').get(id);
+    const hall = await db.prepare('SELECT * FROM halls WHERE id = ?').get(id);
 
-    logAudit(req, 'UPDATE_HALL', 'hall', id, { name: hall.name, code: hall.code, is_active: hall.is_active });
+    await logAudit(req, 'UPDATE_HALL', 'hall', id, { name: hall.name, code: hall.code, is_active: hall.is_active });
 
     res.json({ message: 'Hall updated successfully', hall });
   } catch (err) {
@@ -1270,22 +1244,22 @@ router.put('/halls/:id', (req, res) => {
   }
 });
 
-router.delete('/halls/:id', (req, res) => {
+router.delete('/halls/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid hall ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM halls WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM halls WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Hall not found.' });
     }
 
-    db.prepare('UPDATE halls SET is_active = 0 WHERE id = ?').run(id);
-    const hall = db.prepare('SELECT * FROM halls WHERE id = ?').get(id);
+    await db.prepare('UPDATE halls SET is_active = 0 WHERE id = ?').run(id);
+    const hall = await db.prepare('SELECT * FROM halls WHERE id = ?').get(id);
 
-    logAudit(req, 'DELETE_HALL', 'hall', id, { code: existing.code });
+    await logAudit(req, 'DELETE_HALL', 'hall', id, { code: existing.code });
 
     res.json({ message: 'Hall deactivated successfully', hall });
   } catch (err) {
@@ -1297,9 +1271,9 @@ router.delete('/halls/:id', (req, res) => {
 // 8. EXAMINATION TYPES
 // =====================================================
 
-router.get('/examination-types', (req, res) => {
+router.get('/examination-types', async (req, res) => {
   try {
-    const examinationTypes = db
+    const examinationTypes = await db
       .prepare('SELECT * FROM examination_types ORDER BY id ASC')
       .all();
 
@@ -1313,7 +1287,7 @@ router.get('/examination-types', (req, res) => {
 // 9. FEE STRUCTURES
 // =====================================================
 
-router.get('/fee-structures', (req, res) => {
+router.get('/fee-structures', async (req, res) => {
   try {
     const { examination_type_id, department_id, is_active } = req.query;
     const conditions = [];
@@ -1339,7 +1313,7 @@ router.get('/fee-structures', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const feeStructures = db
+    const feeStructures = await db
       .prepare(`
         SELECT fs.*,
                et.name AS examination_type_name,
@@ -1359,7 +1333,7 @@ router.get('/fee-structures', (req, res) => {
   }
 });
 
-router.post('/fee-structures', (req, res) => {
+router.post('/fee-structures', async (req, res) => {
   try {
     const { name, examination_type_id, department_id, fee_component, amount } = req.body;
 
@@ -1376,7 +1350,7 @@ router.post('/fee-structures', (req, res) => {
     if (examination_type_id !== undefined && examination_type_id !== null && examination_type_id !== '') {
       examTypeId = parseId(examination_type_id);
       if (!examTypeId) return res.status(400).json({ error: 'Invalid examination_type_id.' });
-      const examType = db.prepare('SELECT id FROM examination_types WHERE id = ?').get(examTypeId);
+      const examType = await db.prepare('SELECT id FROM examination_types WHERE id = ?').get(examTypeId);
       if (!examType) return res.status(400).json({ error: 'Examination type does not exist.' });
     }
 
@@ -1384,18 +1358,18 @@ router.post('/fee-structures', (req, res) => {
     if (department_id !== undefined && department_id !== null && department_id !== '') {
       deptId = parseId(department_id);
       if (!deptId) return res.status(400).json({ error: 'Invalid department_id.' });
-      const dept = db.prepare('SELECT id FROM departments WHERE id = ?').get(deptId);
+      const dept = await db.prepare('SELECT id FROM departments WHERE id = ?').get(deptId);
       if (!dept) return res.status(400).json({ error: 'Department does not exist.' });
     }
 
-    const result = db
+    const result = await db
       .prepare(`
         INSERT INTO fee_structures (name, examination_type_id, department_id, fee_component, amount)
-        VALUES (?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?) RETURNING id
       `)
       .run(name.trim(), examTypeId, deptId, fee_component.trim(), parsedAmount);
 
-    const feeStructure = db
+    const feeStructure = await db
       .prepare(`
         SELECT fs.*,
                et.name AS examination_type_name,
@@ -1406,9 +1380,9 @@ router.post('/fee-structures', (req, res) => {
         LEFT JOIN departments d ON fs.department_id = d.id
         WHERE fs.id = ?
       `)
-      .get(result.lastInsertRowid);
+      .get(result.insertedId);
 
-    logAudit(req, 'CREATE_FEE_STRUCTURE', 'fee_structure', feeStructure.id, {
+    await logAudit(req, 'CREATE_FEE_STRUCTURE', 'fee_structure', feeStructure.id, {
       name: feeStructure.name,
       fee_component: feeStructure.fee_component,
       amount: feeStructure.amount,
@@ -1420,14 +1394,14 @@ router.post('/fee-structures', (req, res) => {
   }
 });
 
-router.put('/fee-structures/:id', (req, res) => {
+router.put('/fee-structures/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid fee structure ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM fee_structures WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM fee_structures WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Fee structure not found.' });
     }
@@ -1453,7 +1427,7 @@ router.put('/fee-structures/:id', (req, res) => {
       } else {
         examTypeId = parseId(examination_type_id);
         if (!examTypeId) return res.status(400).json({ error: 'Invalid examination_type_id.' });
-        const examType = db.prepare('SELECT id FROM examination_types WHERE id = ?').get(examTypeId);
+        const examType = await db.prepare('SELECT id FROM examination_types WHERE id = ?').get(examTypeId);
         if (!examType) return res.status(400).json({ error: 'Examination type does not exist.' });
       }
     }
@@ -1465,12 +1439,12 @@ router.put('/fee-structures/:id', (req, res) => {
       } else {
         deptId = parseId(department_id);
         if (!deptId) return res.status(400).json({ error: 'Invalid department_id.' });
-        const dept = db.prepare('SELECT id FROM departments WHERE id = ?').get(deptId);
+        const dept = await db.prepare('SELECT id FROM departments WHERE id = ?').get(deptId);
         if (!dept) return res.status(400).json({ error: 'Department does not exist.' });
       }
     }
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE fee_structures
       SET name = ?, examination_type_id = ?, department_id = ?, fee_component = ?, amount = ?, is_active = ?
       WHERE id = ?
@@ -1484,7 +1458,7 @@ router.put('/fee-structures/:id', (req, res) => {
       id
     );
 
-    const feeStructure = db
+    const feeStructure = await db
       .prepare(`
         SELECT fs.*,
                et.name AS examination_type_name,
@@ -1497,7 +1471,7 @@ router.put('/fee-structures/:id', (req, res) => {
       `)
       .get(id);
 
-    logAudit(req, 'UPDATE_FEE_STRUCTURE', 'fee_structure', id, {
+    await logAudit(req, 'UPDATE_FEE_STRUCTURE', 'fee_structure', id, {
       name: feeStructure.name,
       amount: feeStructure.amount,
       is_active: feeStructure.is_active,
@@ -1509,22 +1483,22 @@ router.put('/fee-structures/:id', (req, res) => {
   }
 });
 
-router.delete('/fee-structures/:id', (req, res) => {
+router.delete('/fee-structures/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid fee structure ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM fee_structures WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM fee_structures WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Fee structure not found.' });
     }
 
-    db.prepare('UPDATE fee_structures SET is_active = 0 WHERE id = ?').run(id);
-    const feeStructure = db.prepare('SELECT * FROM fee_structures WHERE id = ?').get(id);
+    await db.prepare('UPDATE fee_structures SET is_active = 0 WHERE id = ?').run(id);
+    const feeStructure = await db.prepare('SELECT * FROM fee_structures WHERE id = ?').get(id);
 
-    logAudit(req, 'DELETE_FEE_STRUCTURE', 'fee_structure', id, { name: existing.name });
+    await logAudit(req, 'DELETE_FEE_STRUCTURE', 'fee_structure', id, { name: existing.name });
 
     res.json({ message: 'Fee structure deactivated successfully', fee_structure: feeStructure });
   } catch (err) {
@@ -1536,7 +1510,7 @@ router.delete('/fee-structures/:id', (req, res) => {
 // 10. USERS MANAGEMENT
 // =====================================================
 
-router.get('/users', (req, res) => {
+router.get('/users', async (req, res) => {
   try {
     const { role, is_active, search } = req.query;
     const conditions = [];
@@ -1558,18 +1532,18 @@ router.get('/users', (req, res) => {
     if (isNonEmptyString(search)) {
       const pattern = `%${search.trim()}%`;
       conditions.push(`(
-        u.user_id LIKE ? OR
-        u.email LIKE ? OR
-        u.first_name LIKE ? OR
-        u.last_name LIKE ? OR
-        sp.student_id LIKE ? OR
-        fp.faculty_id LIKE ?
+        u.user_id ILIKE ? OR
+        u.email ILIKE ? OR
+        u.first_name ILIKE ? OR
+        u.last_name ILIKE ? OR
+        sp.student_id ILIKE ? OR
+        fp.faculty_id ILIKE ?
       )`);
       params.push(pattern, pattern, pattern, pattern, pattern, pattern);
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const users = db
+    const users = await db
       .prepare(`
         SELECT u.id,
                u.user_id,
@@ -1646,7 +1620,7 @@ router.post('/users/faculty', async (req, res) => {
       if (!deptId) {
         return res.status(400).json({ error: 'Invalid department_id.' });
       }
-      const dept = db.prepare('SELECT id FROM departments WHERE id = ?').get(deptId);
+      const dept = await db.prepare('SELECT id FROM departments WHERE id = ?').get(deptId);
       if (!dept) {
         return res.status(400).json({ error: 'Department does not exist.' });
       }
@@ -1655,14 +1629,14 @@ router.post('/users/faculty', async (req, res) => {
     const cleanFacultyId = faculty_id.trim();
     const cleanEmail = email.trim().toLowerCase();
 
-    const duplicateUser = db
+    const duplicateUser = await db
       .prepare('SELECT id FROM users WHERE email = ? OR user_id = ?')
       .get(cleanEmail, cleanFacultyId);
     if (duplicateUser) {
       return res.status(409).json({ error: 'A user with this email or faculty_id already exists.' });
     }
 
-    const duplicateFaculty = db
+    const duplicateFaculty = await db
       .prepare('SELECT id FROM faculty_profiles WHERE faculty_id = ?')
       .get(cleanFacultyId);
     if (duplicateFaculty) {
@@ -1672,11 +1646,11 @@ router.post('/users/faculty', async (req, res) => {
     const salt = await bcrypt.genSalt(12);
     const passwordHash = await bcrypt.hash(password, salt);
 
-    const createFacultyTx = db.transaction(() => {
-      const userResult = db
+    const createFacultyTx = db.transaction(async () => {
+      const userResult = await db
         .prepare(`
           INSERT INTO users (user_id, email, password_hash, role, first_name, last_name, phone)
-          VALUES (?, ?, ?, 'faculty', ?, ?, ?)
+          VALUES (?, ?, ?, 'faculty', ?, ?, ?) RETURNING id
         `)
         .run(
           cleanFacultyId,
@@ -1687,9 +1661,9 @@ router.post('/users/faculty', async (req, res) => {
           isNonEmptyString(phone) ? phone.trim() : null
         );
 
-      const newUserId = userResult.lastInsertRowid;
+      const newUserId = userResult.insertedId;
 
-      db.prepare(`
+      await db.prepare(`
         INSERT INTO faculty_profiles (user_id, faculty_id, department_id, designation, specialization, date_of_joining)
         VALUES (?, ?, ?, ?, ?, ?)
       `).run(
@@ -1701,7 +1675,7 @@ router.post('/users/faculty', async (req, res) => {
         isNonEmptyString(date_of_joining) ? date_of_joining.trim() : null
       );
 
-      return db
+      return await db
         .prepare(`
           SELECT u.id,
                  u.user_id,
@@ -1727,9 +1701,9 @@ router.post('/users/faculty', async (req, res) => {
         .get(newUserId);
     });
 
-    const user = createFacultyTx();
+    const user = await createFacultyTx();
 
-    logAudit(req, 'CREATE_FACULTY_USER', 'user', user.id, {
+    await logAudit(req, 'CREATE_FACULTY_USER', 'user', user.id, {
       faculty_id: user.faculty_id,
       email: user.email,
       department_id: user.department_id,
@@ -1741,7 +1715,7 @@ router.post('/users/faculty', async (req, res) => {
   }
 });
 
-router.put('/users/:id/status', (req, res) => {
+router.put('/users/:id/status', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
@@ -1752,7 +1726,7 @@ router.put('/users/:id/status', (req, res) => {
       return res.status(400).json({ error: 'You cannot change your own active status.' });
     }
 
-    const existing = db.prepare('SELECT id, user_id, email, role, is_active FROM users WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT id, user_id, email, role, is_active FROM users WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'User not found.' });
     }
@@ -1764,13 +1738,13 @@ router.put('/users/:id/status', (req, res) => {
         ? 0
         : 1;
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE users
-      SET is_active = ?, updated_at = datetime('now')
+      SET is_active = ?, updated_at = ecms_timestamp()
       WHERE id = ?
     `).run(nextStatus, id);
 
-    const user = db
+    const user = await db
       .prepare(`
         SELECT id, user_id, email, role, first_name, last_name, phone, is_active, created_at, updated_at
         FROM users
@@ -1778,7 +1752,7 @@ router.put('/users/:id/status', (req, res) => {
       `)
       .get(id);
 
-    logAudit(req, 'TOGGLE_USER_STATUS', 'user', id, {
+    await logAudit(req, 'TOGGLE_USER_STATUS', 'user', id, {
       previous_status: existing.is_active,
       new_status: nextStatus,
     });
@@ -1793,16 +1767,16 @@ router.put('/users/:id/status', (req, res) => {
 // 11. INSTITUTION CONFIG
 // =====================================================
 
-router.get('/config', (req, res) => {
+router.get('/config', async (req, res) => {
   try {
-    const configs = db.prepare('SELECT * FROM institution_config ORDER BY id ASC').all();
+    const configs = await db.prepare('SELECT * FROM institution_config ORDER BY id ASC').all();
     res.json({ configs });
   } catch (err) {
     handleRouteError(res, err, 'Failed to fetch institution config');
   }
 });
 
-router.put('/config', (req, res) => {
+router.put('/config', async (req, res) => {
   try {
     const items = Array.isArray(req.body) ? req.body : req.body?.configs;
     if (!Array.isArray(items) || items.length === 0) {
@@ -1820,23 +1794,23 @@ router.put('/config', (req, res) => {
 
     const upsertStmt = db.prepare(`
       INSERT INTO institution_config (config_key, config_value, updated_at)
-      VALUES (?, ?, datetime('now'))
+      VALUES (?, ?, ecms_timestamp())
       ON CONFLICT(config_key) DO UPDATE SET
         config_value = excluded.config_value,
-        updated_at = datetime('now')
+        updated_at = ecms_timestamp()
     `);
 
-    const updateConfigTx = db.transaction(() => {
+    const updateConfigTx = db.transaction(async () => {
       for (const item of items) {
         const value = item.config_value === null ? '' : String(item.config_value);
-        upsertStmt.run(item.config_key.trim(), value);
+        await upsertStmt.run(item.config_key.trim(), value);
       }
-      return db.prepare('SELECT * FROM institution_config ORDER BY id ASC').all();
+      return await db.prepare('SELECT * FROM institution_config ORDER BY id ASC').all();
     });
 
-    const configs = updateConfigTx();
+    const configs = await updateConfigTx();
 
-    logAudit(req, 'UPDATE_INSTITUTION_CONFIG', 'institution_config', null, {
+    await logAudit(req, 'UPDATE_INSTITUTION_CONFIG', 'institution_config', null, {
       keys: items.map((i) => i.config_key.trim()),
     });
 
@@ -1846,41 +1820,23 @@ router.put('/config', (req, res) => {
   }
 });
 
-router.post('/config/logo', handleLogoUpload, (req, res) => {
+router.post('/config/logo', handleLogoUpload, async (req, res) => {
   try {
     const file = req.uploadedLogo;
-    const relativeLogoPath = `/uploads/logos/${file.filename}`;
+    const relativeLogoPath = '/api/logo';
+    const config = await db.transaction(async () => {
+      await saveFile('logos/institution', file.buffer, file.mimetype, file.originalname);
+      return db.prepare(`
+        INSERT INTO institution_config (config_key, config_value, config_type, description, updated_at)
+        VALUES ('institution_logo', ?, 'file', 'Institution logo URL', ecms_timestamp())
+        ON CONFLICT(config_key) DO UPDATE SET
+          config_value = excluded.config_value,
+          updated_at = ecms_timestamp()
+        RETURNING *
+      `).get(relativeLogoPath);
+    })();
 
-    const previous = db
-      .prepare("SELECT config_value FROM institution_config WHERE config_key = 'institution_logo'")
-      .get();
-
-    db.prepare(`
-      INSERT INTO institution_config (config_key, config_value, config_type, description, updated_at)
-      VALUES ('institution_logo', ?, 'file', 'Path to institution logo file', datetime('now'))
-      ON CONFLICT(config_key) DO UPDATE SET
-        config_value = excluded.config_value,
-        updated_at = datetime('now')
-    `).run(relativeLogoPath);
-
-    // Clean up previous uploaded logo file if it lived in logoUploadDir
-    if (previous?.config_value && previous.config_value.startsWith('/uploads/logos/')) {
-      const oldFilename = path.basename(previous.config_value);
-      const oldFilePath = path.join(logoUploadDir, oldFilename);
-      if (oldFilename !== file.filename && fs.existsSync(oldFilePath)) {
-        try {
-          fs.unlinkSync(oldFilePath);
-        } catch (_) {
-          // Ignore non-fatal cleanup errors
-        }
-      }
-    }
-
-    const config = db
-      .prepare("SELECT * FROM institution_config WHERE config_key = 'institution_logo'")
-      .get();
-
-    logAudit(req, 'UPLOAD_INSTITUTION_LOGO', 'institution_config', config?.id || null, {
+    await logAudit(req, 'UPLOAD_INSTITUTION_LOGO', 'institution_config', config?.id || null, {
       logo_path: relativeLogoPath,
     });
 
@@ -1934,22 +1890,22 @@ function validateAndNormalizeGradeRules(rules) {
   return { rules: normalized };
 }
 
-function getGradingSystemWithRules(id) {
-  const system = db.prepare('SELECT * FROM grading_systems WHERE id = ?').get(id);
+async function getGradingSystemWithRules(id) {
+  const system = await db.prepare('SELECT * FROM grading_systems WHERE id = ?').get(id);
   if (!system) return null;
-  const gradeRules = db
+  const gradeRules = await db
     .prepare('SELECT * FROM grade_rules WHERE grading_system_id = ? ORDER BY min_percentage DESC, id ASC')
     .all(id);
   return { ...system, grade_rules: gradeRules };
 }
 
-router.get('/grading-systems', (req, res) => {
+router.get('/grading-systems', async (req, res) => {
   try {
-    const systems = db
+    const systems = await db
       .prepare('SELECT * FROM grading_systems ORDER BY is_default DESC, id ASC')
       .all();
 
-    const allRules = db
+    const allRules = await db
       .prepare('SELECT * FROM grade_rules ORDER BY min_percentage DESC, id ASC')
       .all();
 
@@ -1972,7 +1928,7 @@ router.get('/grading-systems', (req, res) => {
   }
 });
 
-router.post('/grading-systems', (req, res) => {
+router.post('/grading-systems', async (req, res) => {
   try {
     const { name, is_default } = req.body;
     const rawRules = req.body.grade_rules || req.body.rules;
@@ -1988,31 +1944,31 @@ router.post('/grading-systems', (req, res) => {
 
     const setDefault = toBooleanInt(is_default, 0);
 
-    const createTx = db.transaction(() => {
+    const createTx = db.transaction(async () => {
       if (setDefault === 1) {
-        db.prepare('UPDATE grading_systems SET is_default = 0').run();
+        await db.prepare('UPDATE grading_systems SET is_default = 0').run();
       }
 
-      const result = db
-        .prepare('INSERT INTO grading_systems (name, is_default, is_active) VALUES (?, ?, 1)')
+      const result = await db
+        .prepare('INSERT INTO grading_systems (name, is_default, is_active) VALUES (?, ?, 1) RETURNING id')
         .run(name.trim(), setDefault);
 
-      const systemId = result.lastInsertRowid;
+      const systemId = result.insertedId;
       const insertRule = db.prepare(`
         INSERT INTO grade_rules (grading_system_id, grade, min_percentage, max_percentage, grade_point, description)
         VALUES (?, ?, ?, ?, ?, ?)
       `);
 
       for (const r of rules) {
-        insertRule.run(systemId, r.grade, r.min_percentage, r.max_percentage, r.grade_point, r.description);
+        await insertRule.run(systemId, r.grade, r.min_percentage, r.max_percentage, r.grade_point, r.description);
       }
 
-      return getGradingSystemWithRules(systemId);
+      return await getGradingSystemWithRules(systemId);
     });
 
-    const gradingSystem = createTx();
+    const gradingSystem = await createTx();
 
-    logAudit(req, 'CREATE_GRADING_SYSTEM', 'grading_system', gradingSystem.id, {
+    await logAudit(req, 'CREATE_GRADING_SYSTEM', 'grading_system', gradingSystem.id, {
       name: gradingSystem.name,
       rules_count: gradingSystem.grade_rules.length,
     });
@@ -2023,14 +1979,14 @@ router.post('/grading-systems', (req, res) => {
   }
 });
 
-router.put('/grading-systems/:id', (req, res) => {
+router.put('/grading-systems/:id', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid grading system ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM grading_systems WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM grading_systems WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Grading system not found.' });
     }
@@ -2057,12 +2013,12 @@ router.put('/grading-systems/:id', (req, res) => {
       nextDefault = 0;
     }
 
-    const updateTx = db.transaction(() => {
+    const updateTx = db.transaction(async () => {
       if (nextDefault === 1) {
-        db.prepare('UPDATE grading_systems SET is_default = 0 WHERE id != ?').run(id);
+        await db.prepare('UPDATE grading_systems SET is_default = 0 WHERE id != ?').run(id);
       }
 
-      db.prepare(`
+      await db.prepare(`
         UPDATE grading_systems
         SET name = ?, is_default = ?, is_active = ?
         WHERE id = ?
@@ -2074,22 +2030,22 @@ router.put('/grading-systems/:id', (req, res) => {
       );
 
       if (validatedRules !== null) {
-        db.prepare('DELETE FROM grade_rules WHERE grading_system_id = ?').run(id);
+        await db.prepare('DELETE FROM grade_rules WHERE grading_system_id = ?').run(id);
         const insertRule = db.prepare(`
           INSERT INTO grade_rules (grading_system_id, grade, min_percentage, max_percentage, grade_point, description)
           VALUES (?, ?, ?, ?, ?, ?)
         `);
         for (const r of validatedRules) {
-          insertRule.run(id, r.grade, r.min_percentage, r.max_percentage, r.grade_point, r.description);
+          await insertRule.run(id, r.grade, r.min_percentage, r.max_percentage, r.grade_point, r.description);
         }
       }
 
-      return getGradingSystemWithRules(id);
+      return await getGradingSystemWithRules(id);
     });
 
-    const gradingSystem = updateTx();
+    const gradingSystem = await updateTx();
 
-    logAudit(req, 'UPDATE_GRADING_SYSTEM', 'grading_system', id, {
+    await logAudit(req, 'UPDATE_GRADING_SYSTEM', 'grading_system', id, {
       name: gradingSystem.name,
       is_default: gradingSystem.is_default,
       is_active: gradingSystem.is_active,
@@ -2101,14 +2057,14 @@ router.put('/grading-systems/:id', (req, res) => {
   }
 });
 
-router.post('/grading-systems/:id/set-default', (req, res) => {
+router.post('/grading-systems/:id/set-default', async (req, res) => {
   try {
     const id = parseId(req.params.id);
     if (!id) {
       return res.status(400).json({ error: 'Invalid grading system ID.' });
     }
 
-    const existing = db.prepare('SELECT * FROM grading_systems WHERE id = ?').get(id);
+    const existing = await db.prepare('SELECT * FROM grading_systems WHERE id = ?').get(id);
     if (!existing) {
       return res.status(404).json({ error: 'Grading system not found.' });
     }
@@ -2116,15 +2072,15 @@ router.post('/grading-systems/:id/set-default', (req, res) => {
       return res.status(400).json({ error: 'Cannot set an inactive grading system as default.' });
     }
 
-    const setDefaultTx = db.transaction(() => {
-      db.prepare('UPDATE grading_systems SET is_default = 0').run();
-      db.prepare('UPDATE grading_systems SET is_default = 1 WHERE id = ?').run(id);
-      return getGradingSystemWithRules(id);
+    const setDefaultTx = db.transaction(async () => {
+      await db.prepare('UPDATE grading_systems SET is_default = 0').run();
+      await db.prepare('UPDATE grading_systems SET is_default = 1 WHERE id = ?').run(id);
+      return await getGradingSystemWithRules(id);
     });
 
-    const gradingSystem = setDefaultTx();
+    const gradingSystem = await setDefaultTx();
 
-    logAudit(req, 'SET_DEFAULT_GRADING_SYSTEM', 'grading_system', id, { name: existing.name });
+    await logAudit(req, 'SET_DEFAULT_GRADING_SYSTEM', 'grading_system', id, { name: existing.name });
 
     res.json({ message: 'Default grading system updated successfully', grading_system: gradingSystem });
   } catch (err) {
@@ -2136,7 +2092,7 @@ router.post('/grading-systems/:id/set-default', (req, res) => {
 // 13. REPORTS
 // =====================================================
 
-router.get('/reports/registrations', (req, res) => {
+router.get('/reports/registrations', async (req, res) => {
   try {
     const { examination_id, department_id, registration_status, payment_status, start_date, end_date } = req.query;
     const conditions = [];
@@ -2179,7 +2135,7 @@ router.get('/reports/registrations', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const records = db
+    const records = await db
       .prepare(`
         SELECT er.id,
                er.registration_number,
@@ -2233,7 +2189,7 @@ router.get('/reports/registrations', (req, res) => {
   }
 });
 
-router.get('/reports/payments', (req, res) => {
+router.get('/reports/payments', async (req, res) => {
   try {
     const { examination_id, department_id, payment_status, payment_method, start_date, end_date } = req.query;
     const conditions = [];
@@ -2276,7 +2232,7 @@ router.get('/reports/payments', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const records = db
+    const records = await db
       .prepare(`
         SELECT pt.*,
                er.registration_number,
@@ -2331,7 +2287,7 @@ router.get('/reports/payments', (req, res) => {
   }
 });
 
-router.get('/reports/attendance', (req, res) => {
+router.get('/reports/attendance', async (req, res) => {
   try {
     const { examination_id, course_id, department_id, status } = req.query;
     const conditions = [];
@@ -2367,7 +2323,7 @@ router.get('/reports/attendance', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const records = db
+    const records = await db
       .prepare(`
         SELECT ar.*,
                e.name AS examination_name,
@@ -2406,7 +2362,7 @@ router.get('/reports/attendance', (req, res) => {
   }
 });
 
-router.get('/reports/results', (req, res) => {
+router.get('/reports/results', async (req, res) => {
   try {
     const { examination_id, course_id, department_id, status, grade } = req.query;
     const conditions = [];
@@ -2447,7 +2403,7 @@ router.get('/reports/results', (req, res) => {
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const records = db
+    const records = await db
       .prepare(`
         SELECT r.*,
                e.name AS examination_name,
@@ -2514,7 +2470,7 @@ router.get('/reports/results', (req, res) => {
 // 14. AUDIT LOGS
 // =====================================================
 
-router.get('/audit-logs', (req, res) => {
+router.get('/audit-logs', async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const rawLimit = parseInt(req.query.limit, 10) || 20;
@@ -2546,11 +2502,11 @@ router.get('/audit-logs', (req, res) => {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const total = db
+    const total = (await db
       .prepare(`SELECT COUNT(*) AS count FROM audit_logs al ${whereClause}`)
-      .get(...params).count;
+      .get(...params)).count;
 
-    const logs = db
+    const logs = await db
       .prepare(`
         SELECT al.*,
                u.user_id AS user_code,

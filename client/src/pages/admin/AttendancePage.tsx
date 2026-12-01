@@ -6,8 +6,7 @@ import {
   UserX,
   Eye,
   Edit3,
-  FileText,
-  ExternalLink,
+  Download,
   Calendar,
   BookOpen,
   User,
@@ -45,7 +44,7 @@ import {
   SearchInput,
   StatCard,
 } from '@/components/ui';
-import api from '@/lib/api';
+import api, { downloadAttachment } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 
 type AttendanceStatus = 'present' | 'absent';
@@ -140,7 +139,6 @@ const ATTENDANCE_STATUS_OPTIONS: { value: AttendanceStatus; label: string }[] = 
   { value: 'absent', label: 'Absent' },
 ];
 
-const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
 
 function extractApiError(err: unknown, fallback: string): string {
   const axiosErr = err as AxiosErrorLike;
@@ -180,11 +178,6 @@ function formatDateTime(value?: string | null): string {
   });
 }
 
-function isImageEvidence(path: string): boolean {
-  const lower = path.toLowerCase();
-  return IMAGE_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
 function getAttendanceBadgeVariant(status: AttendanceStatus): 'success' | 'destructive' {
   return status === 'present' ? 'success' : 'destructive';
 }
@@ -208,6 +201,15 @@ function getUfmStatusBadge(status: UfmStatus): {
 export default function AttendancePage() {
   const { user } = useAuth();
   const { toast } = useToast();
+
+  async function downloadEvidence(id: number) {
+    try {
+      await downloadAttachment(`/seating/ufm/${id}/evidence`, `ufm-evidence-${id}`);
+    } catch {
+      toast({ title: 'Could not download evidence', variant: 'destructive' });
+    }
+  }
+
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('attendance');
   const [examinations, setExaminations] = useState<Examination[]>([]);
@@ -966,32 +968,11 @@ export default function AttendancePage() {
             <div>
               <Label className="text-gray-700">Evidence</Label>
               {selectedUfm.evidence_file ? (
-                <div className="mt-1.5 space-y-2 rounded-md border border-gray-200 p-3">
-                  {isImageEvidence(selectedUfm.evidence_file) && (
-                    <img
-                      src={selectedUfm.evidence_file}
-                      alt={`Evidence for UFM case ${selectedUfm.id}`}
-                      className="max-h-64 w-full rounded object-contain bg-gray-100"
-                    />
-                  )}
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-sm text-gray-700 truncate">
-                      <FileText className="h-4 w-4 shrink-0 text-blue-600" />
-                      <span className="truncate">
-                        {selectedUfm.evidence_file.split('/').pop() || selectedUfm.evidence_file}
-                      </span>
-                    </div>
-                    <a
-                      href={selectedUfm.evidence_file}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-sm font-medium text-blue-600 hover:underline shrink-0"
-                    >
-                      Open File
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
-                  </div>
-                </div>
+                <Button type="button" variant="outline" className="mt-1.5"
+                  onClick={() => void downloadEvidence(selectedUfm.id)}>
+                  <Download className="h-4 w-4" />
+                  Download Evidence
+                </Button>
               ) : (
                 <p className="mt-1 text-sm text-gray-500 italic">No evidence file attached.</p>
               )}

@@ -74,15 +74,10 @@ interface ExaminationCourse {
 }
 
 interface RegistrationRecord {
-  id: number;
-  examination_id: number;
   student_id: number;
-  registration_number?: string | null;
   registration_status: string;
-  payment_status?: string;
   student_user_id?: string | null;
   student_name: string;
-  student_email?: string | null;
   roll_number?: string | null;
 }
 
@@ -112,7 +107,6 @@ interface StudentAttendanceRow {
   display_id: string;
   secondary_id: string | null;
   student_name: string;
-  student_email: string | null;
   registration_status: string | null;
   status: AttendanceStatus;
   remarks: string;
@@ -278,9 +272,7 @@ export default function AttendancePage() {
     setSubmitError(null);
 
     const [regResult, attResult] = await Promise.allSettled([
-      api.get<{ registrations: RegistrationRecord[] }>('/registrations', {
-        params: { examination_id: examId },
-      }),
+      api.get<{ students: RegistrationRecord[] }>(`/seating/roster/${examId}/${courseId}`),
       api.get<{
         records: ExistingAttendanceRecord[];
         summary?: AttendanceSummary;
@@ -290,9 +282,7 @@ export default function AttendancePage() {
     let registrations: RegistrationRecord[] = [];
     let regErrMessage: string | null = null;
     if (regResult.status === 'fulfilled') {
-      registrations = (regResult.value.data.registrations || []).filter(
-        (r) => r.registration_status !== 'cancelled'
-      );
+      registrations = regResult.value.data.students;
     } else {
       regErrMessage = extractApiError(
         regResult.reason,
@@ -346,7 +336,6 @@ export default function AttendancePage() {
         display_id: displayId,
         secondary_id: secondaryId,
         student_name: reg.student_name,
-        student_email: reg.student_email || null,
         registration_status: reg.registration_status || null,
         status: existing ? existing.status : 'present',
         remarks: existing?.remarks ?? '',
@@ -374,7 +363,6 @@ export default function AttendancePage() {
         display_id: displayId,
         secondary_id: secondaryId,
         student_name: existing.student_name,
-        student_email: null,
         registration_status: null,
         status: existing.status,
         remarks: existing.remarks ?? '',
@@ -1007,9 +995,6 @@ export default function AttendancePage() {
                                   </Badge>
                                 )}
                               </div>
-                              {row.student_email && (
-                                <div className="text-xs text-gray-500">{row.student_email}</div>
-                              )}
                             </TableCell>
 
                             <TableCell>

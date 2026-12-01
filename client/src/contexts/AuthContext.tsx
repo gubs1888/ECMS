@@ -17,7 +17,7 @@ interface AuthContextType {
   user: User | null;
   token: string | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  login: (credentials: { email: string } | { faculty_id: string }, password: string) => Promise<void>;
   register: (data: any) => Promise<void>;
   logout: () => void;
   updateUser: (data: Partial<User>) => void;
@@ -52,8 +52,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     fetchUser();
   }, [fetchUser]);
 
-  const login = async (email: string, password: string) => {
-    const res = await api.post('/auth/login', { email, password });
+  const login: AuthContextType['login'] = async (credentials, password) => {
+    const res = await api.post('/auth/login', { ...credentials, password });
     const { token: newToken, user: userData } = res.data;
     localStorage.setItem('ecms_token', newToken);
     localStorage.setItem('ecms_user', JSON.stringify(userData));

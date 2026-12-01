@@ -1,9 +1,8 @@
 const express = require('express');
-const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
-const { v4: uuidv4 } = require('uuid');
 const db = require('../db');
+const { MAX_FILE_SIZE, fileKey, saveFile, loadFile, sendFile } = require('../files');
 const { authenticateToken, authorizeRoles } = require('../middleware/auth');
 
 const router = express.Router();
@@ -46,13 +45,6 @@ function isValidDateString(value) {
 }
 
 // Configure multer for UFM evidence uploads
-const baseUploadDir = process.env.UPLOAD_DIR
-  ? path.resolve(process.env.UPLOAD_DIR)
-  : path.join(__dirname, '..', 'uploads');
-const ufmUploadDir = path.join(baseUploadDir, 'ufm');
-fs.mkdirSync(ufmUploadDir, { recursive: true });
-
-const MAX_FILE_SIZE = Number(process.env.MAX_FILE_SIZE) || 10 * 1024 * 1024;
 const ALLOWED_EVIDENCE_EXTS = new Set([
   '.jpg',
   '.jpeg',
@@ -65,19 +57,8 @@ const ALLOWED_EVIDENCE_EXTS = new Set([
   '.txt',
 ]);
 
-const ufmStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    fs.mkdirSync(ufmUploadDir, { recursive: true });
-    cb(null, ufmUploadDir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase();
-    cb(null, `ufm-${Date.now()}-${uuidv4()}${ext}`);
-  },
-});
-
 const uploadEvidence = multer({
-  storage: ufmStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: MAX_FILE_SIZE },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
@@ -107,19 +88,7 @@ function handleEvidenceUpload(req, res, next) {
   });
 }
 
-function cleanupUploadedFile(file) {
-  if (file && file.path) {
-    try {
-      if (fs.existsSync(file.path)) {
-        fs.unlinkSync(file.path);
-      }
-    } catch (err) {
-      console.error('Failed to clean up uploaded file:', err);
-    }
-  }
-}
-
-function validateAllocations(allocations) {
+async function validateAllocations(allocations) {
   if (!Array.isArray(allocations)) {
     return { error: 'allocations must be an array' };
   }
@@ -163,7 +132,7 @@ function validateAllocations(allocations) {
       "SELECT id FROM users WHERE id = ? AND role = 'student'"
     );
     for (const alloc of normalized) {
-      const student = checkStudentStmt.get(alloc.student_id);
+      const student = await checkStudentStmt.get(alloc.student_id);
       if (!student) {
         return { error: `Student with ID ${alloc.student_id} not found` };
       }
@@ -173,8 +142,8 @@ function validateAllocations(allocations) {
   return { data: normalized };
 }
 
-function getSeatingPlanWithAllocations(planId) {
-  const plan = db
+async function getSeatingPlanWithAllocations(planId) {
+  const plan = await db
     .prepare(
       `
       SELECT
@@ -200,7 +169,7 @@ function getSeatingPlanWithAllocations(planId) {
 
   if (!plan) return null;
 
-  const allocations = db
+  const allocations = await db
     .prepare(
       `
       SELECT
@@ -228,8 +197,8 @@ function getSeatingPlanWithAllocations(planId) {
   return { ...plan, allocations };
 }
 
-function isFacultyAssignedToCourse(facultyId, courseId) {
-  const assignment = db
+async function isFacultyAssignedToCourse(facultyId, courseId) {
+  const assignment = await db
     .prepare(
       'SELECT id FROM course_faculty WHERE course_id = ? AND faculty_id = ? LIMIT 1'
     )
@@ -242,7 +211,7 @@ function isFacultyAssignedToCourse(facultyId, courseId) {
 // =====================================================
 
 // GET /plans - List seating plans (admin sees all, faculty sees own)
-router.get('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.get('/plans', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const userId = getAuthUserId(req);
     const conditions = [];
@@ -272,7 +241,7 @@ router.get('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const plans = db
+    const plans = await db
       .prepare(
         `
         SELECT
@@ -310,7 +279,7 @@ router.get('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
 });
 
 // POST /plans - Faculty/admin creates seating plan with allocations
-router.post('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.post('/plans', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const userId = getAuthUserId(req);
     const { examination_id, course_id, hall_id, exam_date, notes, allocations = [] } =
@@ -339,24 +308,24 @@ router.post('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
     }
 
     // 1. Validate exam, hall, and optional course exist
-    const exam = db.prepare('SELECT id FROM examinations WHERE id = ?').get(examId);
+    const exam = await db.prepare('SELECT id FROM examinations WHERE id = ?').get(examId);
     if (!exam) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    const hall = db.prepare('SELECT id, capacity FROM halls WHERE id = ?').get(parsedHallId);
+    const hall = await db.prepare('SELECT id, capacity FROM halls WHERE id = ?').get(parsedHallId);
     if (!hall) {
       return res.status(404).json({ error: 'Hall not found' });
     }
 
     if (parsedCourseId) {
-      const course = db.prepare('SELECT id FROM courses WHERE id = ?').get(parsedCourseId);
+      const course = await db.prepare('SELECT id FROM courses WHERE id = ?').get(parsedCourseId);
       if (!course) {
         return res.status(404).json({ error: 'Course not found' });
       }
     }
 
-    const allocResult = validateAllocations(allocations);
+    const allocResult = await validateAllocations(allocations);
     if (allocResult.error) {
       return res.status(400).json({ error: allocResult.error });
     }
@@ -372,7 +341,7 @@ router.post('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
     const insertPlan = db.prepare(
       `
       INSERT INTO seating_plans (examination_id, course_id, hall_id, exam_date, created_by, status, notes)
-      VALUES (?, ?, ?, ?, ?, 'draft', ?)
+      VALUES (?, ?, ?, ?, ?, 'draft', ?) RETURNING id
       `
     );
     const insertAllocation = db.prepare(
@@ -382,8 +351,8 @@ router.post('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
       `
     );
 
-    const createPlanTx = db.transaction(() => {
-      const planRes = insertPlan.run(
+    const createPlanTx = db.transaction(async () => {
+      const planRes = await insertPlan.run(
         examId,
         parsedCourseId,
         parsedHallId,
@@ -391,17 +360,17 @@ router.post('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
         userId,
         notes !== undefined && notes !== null ? String(notes).trim() : null
       );
-      const planId = planRes.lastInsertRowid;
+      const planId = planRes.insertedId;
 
       for (const alloc of validAllocations) {
-        insertAllocation.run(planId, alloc.student_id, alloc.seat_number, alloc.row_number);
+        await insertAllocation.run(planId, alloc.student_id, alloc.seat_number, alloc.row_number);
       }
 
       return planId;
     });
 
-    const createdPlanId = createPlanTx();
-    const createdPlan = getSeatingPlanWithAllocations(createdPlanId);
+    const createdPlanId = await createPlanTx();
+    const createdPlan = await getSeatingPlanWithAllocations(createdPlanId);
 
     res.status(201).json({
       message: 'Seating plan created successfully',
@@ -414,14 +383,14 @@ router.post('/plans', authorizeRoles('admin', 'faculty'), (req, res) => {
 });
 
 // GET /plans/:id - Get seating plan with allocations
-router.get('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.get('/plans/:id', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const planId = parsePositiveInt(req.params.id);
     if (!planId) {
       return res.status(400).json({ error: 'Invalid seating plan ID' });
     }
 
-    const plan = getSeatingPlanWithAllocations(planId);
+    const plan = await getSeatingPlanWithAllocations(planId);
     if (!plan) {
       return res.status(404).json({ error: 'Seating plan not found' });
     }
@@ -439,14 +408,14 @@ router.get('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
 });
 
 // PUT /plans/:id - Update seating plan
-router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.put('/plans/:id', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const planId = parsePositiveInt(req.params.id);
     if (!planId) {
       return res.status(400).json({ error: 'Invalid seating plan ID' });
     }
 
-    const existing = db.prepare('SELECT * FROM seating_plans WHERE id = ?').get(planId);
+    const existing = await db.prepare('SELECT * FROM seating_plans WHERE id = ?').get(planId);
     if (!existing) {
       return res.status(404).json({ error: 'Seating plan not found' });
     }
@@ -464,7 +433,7 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
       if (!nextExamId) {
         return res.status(400).json({ error: 'Invalid examination_id' });
       }
-      const exam = db.prepare('SELECT id FROM examinations WHERE id = ?').get(nextExamId);
+      const exam = await db.prepare('SELECT id FROM examinations WHERE id = ?').get(nextExamId);
       if (!exam) {
         return res.status(404).json({ error: 'Examination not found' });
       }
@@ -479,7 +448,7 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
         if (!nextCourseId) {
           return res.status(400).json({ error: 'Invalid course_id' });
         }
-        const course = db.prepare('SELECT id FROM courses WHERE id = ?').get(nextCourseId);
+        const course = await db.prepare('SELECT id FROM courses WHERE id = ?').get(nextCourseId);
         if (!course) {
           return res.status(404).json({ error: 'Course not found' });
         }
@@ -493,7 +462,7 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
         return res.status(400).json({ error: 'Invalid hall_id' });
       }
     }
-    const hall = db.prepare('SELECT id, capacity FROM halls WHERE id = ?').get(nextHallId);
+    const hall = await db.prepare('SELECT id, capacity FROM halls WHERE id = ?').get(nextHallId);
     if (!hall) {
       return res.status(404).json({ error: 'Hall not found' });
     }
@@ -522,7 +491,7 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
 
     let nextAllocations = null;
     if (Object.prototype.hasOwnProperty.call(body, 'allocations')) {
-      const allocResult = validateAllocations(body.allocations);
+      const allocResult = await validateAllocations(body.allocations);
       if (allocResult.error) {
         return res.status(400).json({ error: allocResult.error });
       }
@@ -534,9 +503,9 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
         });
       }
     } else if (hall.capacity > 0) {
-      const currentCount = db
+      const currentCount = (await db
         .prepare('SELECT COUNT(*) AS count FROM seating_allocations WHERE seating_plan_id = ?')
-        .get(planId).count;
+        .get(planId)).count;
       if (currentCount > hall.capacity) {
         return res.status(400).json({
           error: `Existing allocations count (${currentCount}) exceeds selected hall capacity (${hall.capacity})`,
@@ -553,7 +522,7 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
           exam_date = ?,
           status = ?,
           notes = ?,
-          updated_at = datetime('now')
+          updated_at = ecms_timestamp()
       WHERE id = ?
       `
     );
@@ -567,8 +536,8 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
       `
     );
 
-    const updatePlanTx = db.transaction(() => {
-      updatePlanStmt.run(
+    const updatePlanTx = db.transaction(async () => {
+      await updatePlanStmt.run(
         nextExamId,
         nextCourseId,
         nextHallId,
@@ -579,15 +548,15 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
       );
 
       if (nextAllocations !== null) {
-        deleteAllocStmt.run(planId);
+        await deleteAllocStmt.run(planId);
         for (const alloc of nextAllocations) {
-          insertAllocStmt.run(planId, alloc.student_id, alloc.seat_number, alloc.row_number);
+          await insertAllocStmt.run(planId, alloc.student_id, alloc.seat_number, alloc.row_number);
         }
       }
     });
 
-    updatePlanTx();
-    const updatedPlan = getSeatingPlanWithAllocations(planId);
+    await updatePlanTx();
+    const updatedPlan = await getSeatingPlanWithAllocations(planId);
 
     res.json({
       message: 'Seating plan updated successfully',
@@ -600,14 +569,14 @@ router.put('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
 });
 
 // PUT /plans/:id/publish - Publish seating plan
-router.put('/plans/:id/publish', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.put('/plans/:id/publish', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const planId = parsePositiveInt(req.params.id);
     if (!planId) {
       return res.status(400).json({ error: 'Invalid seating plan ID' });
     }
 
-    const existing = db.prepare('SELECT * FROM seating_plans WHERE id = ?').get(planId);
+    const existing = await db.prepare('SELECT * FROM seating_plans WHERE id = ?').get(planId);
     if (!existing) {
       return res.status(404).json({ error: 'Seating plan not found' });
     }
@@ -617,16 +586,16 @@ router.put('/plans/:id/publish', authorizeRoles('admin', 'faculty'), (req, res) 
       return res.status(403).json({ error: 'Access denied to publish this seating plan' });
     }
 
-    db.prepare(
+    await db.prepare(
       `
       UPDATE seating_plans
       SET status = 'published',
-          updated_at = datetime('now')
+          updated_at = ecms_timestamp()
       WHERE id = ?
       `
     ).run(planId);
 
-    const updatedPlan = getSeatingPlanWithAllocations(planId);
+    const updatedPlan = await getSeatingPlanWithAllocations(planId);
 
     res.json({
       message: 'Seating plan published successfully',
@@ -639,14 +608,14 @@ router.put('/plans/:id/publish', authorizeRoles('admin', 'faculty'), (req, res) 
 });
 
 // DELETE /plans/:id - Delete seating plan (cascade deletes allocations)
-router.delete('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.delete('/plans/:id', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const planId = parsePositiveInt(req.params.id);
     if (!planId) {
       return res.status(400).json({ error: 'Invalid seating plan ID' });
     }
 
-    const existing = db.prepare('SELECT * FROM seating_plans WHERE id = ?').get(planId);
+    const existing = await db.prepare('SELECT * FROM seating_plans WHERE id = ?').get(planId);
     if (!existing) {
       return res.status(404).json({ error: 'Seating plan not found' });
     }
@@ -656,7 +625,7 @@ router.delete('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
       return res.status(403).json({ error: 'Access denied to delete this seating plan' });
     }
 
-    db.prepare('DELETE FROM seating_plans WHERE id = ?').run(planId);
+    await db.prepare('DELETE FROM seating_plans WHERE id = ?').run(planId);
 
     res.json({ message: 'Seating plan deleted successfully' });
   } catch (err) {
@@ -670,7 +639,7 @@ router.delete('/plans/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
 // =====================================================
 
 // GET /my-seating - Student gets their published seating allocations
-router.get('/my-seating', authorizeRoles('student'), (req, res) => {
+router.get('/my-seating', authorizeRoles('student'), async (req, res) => {
   try {
     const studentId = getAuthUserId(req);
     const conditions = ['sa.student_id = ?', "sp.status = 'published'"];
@@ -685,7 +654,7 @@ router.get('/my-seating', authorizeRoles('student'), (req, res) => {
       params.push(examinationId);
     }
 
-    const seating = db
+    const seating = await db
       .prepare(
         `
         SELECT
@@ -729,8 +698,53 @@ router.get('/my-seating', authorizeRoles('student'), (req, res) => {
 // ATTENDANCE ROUTES
 // =====================================================
 
+// List student registrations for one scheduled course.
+router.get('/roster/:examId/:courseId', authorizeRoles('admin', 'faculty'), async (req, res) => {
+  try {
+    const examId = parsePositiveInt(req.params.examId);
+    const courseId = parsePositiveInt(req.params.courseId);
+    if (!examId || !courseId) {
+      return res.status(400).json({ error: 'Valid examination and course IDs are required' });
+    }
+
+    const scheduledCourse = await db.prepare(`
+      SELECT e.academic_session_id
+      FROM examination_courses ec
+      JOIN examinations e ON e.id = ec.examination_id
+      WHERE ec.examination_id = ? AND ec.course_id = ? AND e.is_active = 1
+    `).get(examId, courseId);
+    if (!scheduledCourse) {
+      return res.status(404).json({ error: 'Course is not scheduled for this examination' });
+    }
+
+    if (req.user.role === 'faculty' && !await db.prepare(`
+      SELECT 1 FROM course_faculty
+      WHERE course_id = ? AND faculty_id = ? AND academic_session_id = ?
+    `).get(courseId, getAuthUserId(req), scheduledCourse.academic_session_id)) {
+      return res.status(403).json({ error: 'You are not assigned to this course in this session' });
+    }
+
+    const students = await db.prepare(`
+      SELECT r.student_id, r.registration_status, u.user_id AS student_user_id,
+             u.first_name || ' ' || u.last_name AS student_name, sp.student_id AS roll_number
+      FROM exam_registrations r
+      JOIN exam_registration_courses rc ON rc.registration_id = r.id
+      JOIN users u ON u.id = r.student_id
+      LEFT JOIN student_profiles sp ON sp.user_id = u.id
+      WHERE r.examination_id = ? AND rc.course_id = ?
+        AND r.registration_status NOT IN ('cancelled', 'rejected')
+      ORDER BY u.first_name, u.last_name, u.id
+    `).all(examId, courseId);
+
+    return res.json({ students });
+  } catch (err) {
+    console.error('Error fetching examination course roster:', err);
+    return res.status(500).json({ error: 'Failed to load examination course roster' });
+  }
+});
+
 // POST /attendance - Faculty submits attendance
-router.post('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.post('/attendance', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const userId = getAuthUserId(req);
     const { examination_id, course_id, records } = req.body || {};
@@ -749,18 +763,18 @@ router.post('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
       return res.status(400).json({ error: 'records must be a non-empty array' });
     }
 
-    const exam = db.prepare('SELECT id FROM examinations WHERE id = ?').get(examId);
+    const exam = await db.prepare('SELECT id FROM examinations WHERE id = ?').get(examId);
     if (!exam) {
       return res.status(404).json({ error: 'Examination not found' });
     }
 
-    const course = db.prepare('SELECT id FROM courses WHERE id = ?').get(parsedCourseId);
+    const course = await db.prepare('SELECT id FROM courses WHERE id = ?').get(parsedCourseId);
     if (!course) {
       return res.status(404).json({ error: 'Course not found' });
     }
 
     // 1. Verify faculty is assigned to course
-    if (req.user.role === 'faculty' && !isFacultyAssignedToCourse(userId, parsedCourseId)) {
+    if (req.user.role === 'faculty' && !await isFacultyAssignedToCourse(userId, parsedCourseId)) {
       return res.status(403).json({
         error: 'You are not assigned to this course to submit attendance',
       });
@@ -794,7 +808,7 @@ router.post('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
         });
       }
 
-      const student = checkStudentStmt.get(studentId);
+      const student = await checkStudentStmt.get(studentId);
       if (!student) {
         return res.status(404).json({ error: `Student with ID ${studentId} not found` });
       }
@@ -809,18 +823,23 @@ router.post('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
       });
     }
 
-    // 2 & 3. Upsert attendance_records using INSERT OR REPLACE inside a transaction
+    // 2 & 3. Upsert attendance_records with ON CONFLICT inside a transaction
     const upsertStmt = db.prepare(
       `
-      INSERT OR REPLACE INTO attendance_records
+      INSERT INTO attendance_records
         (examination_id, course_id, student_id, faculty_id, status, remarks, recorded_date)
-      VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+      VALUES (?, ?, ?, ?, ?, ?, ecms_timestamp())
+      ON CONFLICT (examination_id, course_id, student_id) DO UPDATE SET
+        faculty_id = EXCLUDED.faculty_id,
+        status = EXCLUDED.status,
+        remarks = EXCLUDED.remarks,
+        recorded_date = EXCLUDED.recorded_date
       `
     );
 
-    const submitAttendanceTx = db.transaction(() => {
+    const submitAttendanceTx = db.transaction(async () => {
       for (const rec of normalizedRecords) {
-        upsertStmt.run(
+        await upsertStmt.run(
           examId,
           parsedCourseId,
           rec.student_id,
@@ -831,9 +850,9 @@ router.post('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
       }
     });
 
-    submitAttendanceTx();
+    await submitAttendanceTx();
 
-    const savedRecords = db
+    const savedRecords = await db
       .prepare(
         `
         SELECT
@@ -864,7 +883,7 @@ router.post('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
 });
 
 // GET /attendance - List attendance (faculty sees own courses, admin sees all)
-router.get('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.get('/attendance', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const userId = getAuthUserId(req);
     const conditions = [];
@@ -905,7 +924,7 @@ router.get('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const records = db
+    const records = await db
       .prepare(
         `
         SELECT
@@ -940,7 +959,7 @@ router.get('/attendance', authorizeRoles('admin', 'faculty'), (req, res) => {
 router.get(
   '/attendance/exam/:examId/course/:courseId',
   authorizeRoles('admin', 'faculty'),
-  (req, res) => {
+  async (req, res) => {
     try {
       const examId = parsePositiveInt(req.params.examId);
       const courseId = parsePositiveInt(req.params.courseId);
@@ -949,24 +968,24 @@ router.get(
         return res.status(400).json({ error: 'Invalid examId or courseId' });
       }
 
-      const exam = db.prepare('SELECT id, name FROM examinations WHERE id = ?').get(examId);
+      const exam = await db.prepare('SELECT id, name FROM examinations WHERE id = ?').get(examId);
       if (!exam) {
         return res.status(404).json({ error: 'Examination not found' });
       }
 
-      const course = db.prepare('SELECT id, name, code FROM courses WHERE id = ?').get(courseId);
+      const course = await db.prepare('SELECT id, name, code FROM courses WHERE id = ?').get(courseId);
       if (!course) {
         return res.status(404).json({ error: 'Course not found' });
       }
 
       const userId = getAuthUserId(req);
-      if (req.user.role === 'faculty' && !isFacultyAssignedToCourse(userId, courseId)) {
+      if (req.user.role === 'faculty' && !await isFacultyAssignedToCourse(userId, courseId)) {
         return res.status(403).json({
           error: 'You are not assigned to this course',
         });
       }
 
-      const records = db
+      const records = await db
         .prepare(
           `
           SELECT
@@ -1021,7 +1040,7 @@ router.post(
   '/ufm',
   authorizeRoles('admin', 'faculty'),
   handleEvidenceUpload,
-  (req, res) => {
+  async (req, res) => {
     try {
       const userId = getAuthUserId(req);
       const { examination_id, course_id, student_id, ufm_type, description } =
@@ -1032,47 +1051,39 @@ router.post(
       const parsedStudentId = parsePositiveInt(student_id);
 
       if (!examId) {
-        cleanupUploadedFile(req.file);
         return res.status(400).json({ error: 'Valid examination_id is required' });
       }
       if (!parsedCourseId) {
-        cleanupUploadedFile(req.file);
         return res.status(400).json({ error: 'Valid course_id is required' });
       }
       if (!parsedStudentId) {
-        cleanupUploadedFile(req.file);
         return res.status(400).json({ error: 'Valid student_id is required' });
       }
       if (typeof ufm_type !== 'string' || !ufm_type.trim()) {
-        cleanupUploadedFile(req.file);
         return res.status(400).json({ error: 'ufm_type is required' });
       }
       if (typeof description !== 'string' || !description.trim()) {
-        cleanupUploadedFile(req.file);
         return res.status(400).json({ error: 'description is required' });
       }
 
-      const exam = db.prepare('SELECT id, name FROM examinations WHERE id = ?').get(examId);
+      const exam = await db.prepare('SELECT id, name FROM examinations WHERE id = ?').get(examId);
       if (!exam) {
-        cleanupUploadedFile(req.file);
         return res.status(404).json({ error: 'Examination not found' });
       }
 
-      const course = db.prepare('SELECT id, name, code FROM courses WHERE id = ?').get(parsedCourseId);
+      const course = await db.prepare('SELECT id, name, code FROM courses WHERE id = ?').get(parsedCourseId);
       if (!course) {
-        cleanupUploadedFile(req.file);
         return res.status(404).json({ error: 'Course not found' });
       }
 
-      const student = db
+      const student = await db
         .prepare("SELECT id, first_name, last_name FROM users WHERE id = ? AND role = 'student'")
         .get(parsedStudentId);
       if (!student) {
-        cleanupUploadedFile(req.file);
         return res.status(404).json({ error: 'Student not found' });
       }
 
-      const evidencePath = req.file ? `/uploads/ufm/${req.file.filename}` : null;
+      const evidenceKey = req.file ? fileKey('ufm') : null;
       const trimmedType = ufm_type.trim();
       const trimmedDesc = description.trim();
       const studentFullName = `${student.first_name} ${student.last_name}`;
@@ -1081,7 +1092,7 @@ router.post(
         `
         INSERT INTO ufm_records
           (examination_id, course_id, student_id, reported_by, ufm_type, description, evidence_file, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'reported')
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'reported') RETURNING id
         `
       );
       const getAdminsStmt = db.prepare(
@@ -1094,33 +1105,34 @@ router.post(
         `
       );
 
-      const createUfmTx = db.transaction(() => {
-        const result = insertUfmStmt.run(
+      const createUfmTx = db.transaction(async () => {
+        if (req.file) await saveFile(evidenceKey, req.file.buffer, req.file.mimetype, req.file.originalname);
+        const result = await insertUfmStmt.run(
           examId,
           parsedCourseId,
           parsedStudentId,
           userId,
           trimmedType,
           trimmedDesc,
-          evidencePath
+          evidenceKey
         );
-        const ufmId = result.lastInsertRowid;
+        const ufmId = result.insertedId;
 
-        const admins = getAdminsStmt.all();
+        const admins = await getAdminsStmt.all();
         const notifTitle = 'New UFM Case Reported';
         const notifMessage = `UFM case (${trimmedType}) reported for ${studentFullName} in ${course.name} (${exam.name}).`;
         const notifLink = `/ufm/${ufmId}`;
 
         for (const admin of admins) {
-          insertNotificationStmt.run(admin.id, notifTitle, notifMessage, notifLink);
+          await insertNotificationStmt.run(admin.id, notifTitle, notifMessage, notifLink);
         }
 
         return ufmId;
       });
 
-      const createdUfmId = createUfmTx();
+      const createdUfmId = await createUfmTx();
 
-      const record = db
+      const record = await db
         .prepare(
           `
           SELECT
@@ -1147,7 +1159,6 @@ router.post(
         ufm: record,
       });
     } catch (err) {
-      cleanupUploadedFile(req.file);
       console.error('Error reporting UFM case:', err);
       res.status(500).json({ error: 'Failed to report UFM case' });
     }
@@ -1155,7 +1166,7 @@ router.post(
 );
 
 // GET /ufm - List UFM records (faculty sees own reports, admin sees all)
-router.get('/ufm', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.get('/ufm', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const userId = getAuthUserId(req);
     const conditions = [];
@@ -1194,7 +1205,7 @@ router.get('/ufm', authorizeRoles('admin', 'faculty'), (req, res) => {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const records = db
+    const records = await db
       .prepare(
         `
         SELECT
@@ -1228,14 +1239,14 @@ router.get('/ufm', authorizeRoles('admin', 'faculty'), (req, res) => {
 });
 
 // PUT /ufm/:id - Admin updates UFM status and/or action_taken
-router.put('/ufm/:id', authorizeRoles('admin'), (req, res) => {
+router.put('/ufm/:id', authorizeRoles('admin'), async (req, res) => {
   try {
     const ufmId = parsePositiveInt(req.params.id);
     if (!ufmId) {
       return res.status(400).json({ error: 'Invalid UFM record ID' });
     }
 
-    const existing = db.prepare('SELECT * FROM ufm_records WHERE id = ?').get(ufmId);
+    const existing = await db.prepare('SELECT * FROM ufm_records WHERE id = ?').get(ufmId);
     if (!existing) {
       return res.status(404).json({ error: 'UFM record not found' });
     }
@@ -1271,19 +1282,19 @@ router.put('/ufm/:id', authorizeRoles('admin'), (req, res) => {
 
     const adminId = getAuthUserId(req);
 
-    db.prepare(
+    await db.prepare(
       `
       UPDATE ufm_records
       SET status = ?,
           action_taken = ?,
           reviewed_by = ?,
-          review_date = datetime('now'),
-          updated_at = datetime('now')
+          review_date = ecms_timestamp(),
+          updated_at = ecms_timestamp()
       WHERE id = ?
       `
     ).run(nextStatus, nextActionTaken, adminId, ufmId);
 
-    const updated = db
+    const updated = await db
       .prepare(
         `
         SELECT
@@ -1318,14 +1329,14 @@ router.put('/ufm/:id', authorizeRoles('admin'), (req, res) => {
 });
 
 // GET /ufm/:id - Get single UFM record details
-router.get('/ufm/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
+router.get('/ufm/:id', authorizeRoles('admin', 'faculty'), async (req, res) => {
   try {
     const ufmId = parsePositiveInt(req.params.id);
     if (!ufmId) {
       return res.status(400).json({ error: 'Invalid UFM record ID' });
     }
 
-    const record = db
+    const record = await db
       .prepare(
         `
         SELECT
@@ -1365,6 +1376,24 @@ router.get('/ufm/:id', authorizeRoles('admin', 'faculty'), (req, res) => {
   } catch (err) {
     console.error('Error fetching UFM record:', err);
     res.status(500).json({ error: 'Failed to fetch UFM record' });
+  }
+});
+
+router.get('/ufm/:id/evidence', authorizeRoles('admin', 'faculty'), async (req, res) => {
+  try {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid UFM record ID' });
+    const record = await db.prepare('SELECT reported_by, evidence_file FROM ufm_records WHERE id = ?').get(id);
+    if (!record) return res.status(404).json({ error: 'UFM record not found' });
+    if (req.user.role === 'faculty' && record.reported_by !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied to this UFM record' });
+    }
+    const file = record.evidence_file && await loadFile(record.evidence_file);
+    if (!file) return res.status(404).json({ error: 'Evidence file not found' });
+    return sendFile(res, file);
+  } catch (err) {
+    console.error('Error downloading UFM evidence:', err);
+    return res.status(500).json({ error: 'Failed to download evidence' });
   }
 });
 

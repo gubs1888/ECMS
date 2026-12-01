@@ -41,8 +41,8 @@ function parseIsReadFilter(value) {
 /**
  * Fetch a notification by ID and verify it belongs to the given user.
  */
-function getOwnedNotification(notificationId, userId) {
-  const notification = db
+async function getOwnedNotification(notificationId, userId) {
+  const notification = await db
     .prepare('SELECT * FROM notifications WHERE id = ?')
     .get(notificationId);
 
@@ -59,7 +59,7 @@ function getOwnedNotification(notificationId, userId) {
  * GET /
  * List notifications for the authenticated user with optional filtering and pagination.
  */
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     const userId = req.user.id;
     const isReadFilter = parseIsReadFilter(req.query.is_read);
@@ -90,11 +90,11 @@ router.get('/', (req, res) => {
 
     const whereClause = conditions.join(' AND ');
 
-    const countRow = db
+    const countRow = await db
       .prepare(`SELECT COUNT(*) AS total FROM notifications WHERE ${whereClause}`)
       .get(...params);
 
-    const notifications = db
+    const notifications = await db
       .prepare(
         `SELECT * FROM notifications
          WHERE ${whereClause}
@@ -119,9 +119,9 @@ router.get('/', (req, res) => {
  * GET /unread-count
  * Get the count of unread notifications for the authenticated user.
  */
-router.get('/unread-count', (req, res) => {
+router.get('/unread-count', async (req, res) => {
   try {
-    const row = db
+    const row = await db
       .prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND is_read = 0')
       .get(req.user.id);
 
@@ -139,9 +139,9 @@ router.get('/unread-count', (req, res) => {
  * PUT /mark-all-read
  * Mark all notifications for the authenticated user as read.
  */
-router.put('/mark-all-read', (req, res) => {
+router.put('/mark-all-read', async (req, res) => {
   try {
-    const result = db
+    const result = await db
       .prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0')
       .run(req.user.id);
 
@@ -159,22 +159,22 @@ router.put('/mark-all-read', (req, res) => {
  * PUT /:id/read
  * Mark a specific notification as read after verifying ownership.
  */
-router.put('/:id/read', (req, res) => {
+router.put('/:id/read', async (req, res) => {
   try {
     const notificationId = parsePositiveId(req.params.id);
     if (!notificationId) {
       return res.status(400).json({ error: 'Invalid notification ID' });
     }
 
-    const { status, error } = getOwnedNotification(notificationId, req.user.id);
+    const { status, error } = await getOwnedNotification(notificationId, req.user.id);
     if (error) {
       return res.status(status).json({ error });
     }
 
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
+    await db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
       .run(notificationId, req.user.id);
 
-    const updated = db
+    const updated = await db
       .prepare('SELECT * FROM notifications WHERE id = ?')
       .get(notificationId);
 
@@ -192,19 +192,19 @@ router.put('/:id/read', (req, res) => {
  * DELETE /:id
  * Delete a specific notification after verifying ownership.
  */
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   try {
     const notificationId = parsePositiveId(req.params.id);
     if (!notificationId) {
       return res.status(400).json({ error: 'Invalid notification ID' });
     }
 
-    const { status, error } = getOwnedNotification(notificationId, req.user.id);
+    const { status, error } = await getOwnedNotification(notificationId, req.user.id);
     if (error) {
       return res.status(status).json({ error });
     }
 
-    db.prepare('DELETE FROM notifications WHERE id = ? AND user_id = ?')
+    await db.prepare('DELETE FROM notifications WHERE id = ? AND user_id = ?')
       .run(notificationId, req.user.id);
 
     return res.json({

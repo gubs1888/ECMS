@@ -5,7 +5,7 @@ const db = require('../db');
  * Authenticates incoming requests using a Bearer JWT in the Authorization header.
  * Populates req.user with { id, userId, email, role, firstName, lastName }.
  */
-function authenticateToken(req, res, next) {
+async function authenticateToken(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Access token required' });
@@ -28,7 +28,7 @@ function authenticateToken(req, res, next) {
       return res.status(401).json({ error: 'Invalid token payload' });
     }
 
-    const currentUser = db.prepare('SELECT id, user_id, email, role, first_name, last_name, is_active FROM users WHERE id = ?').get(decoded.id);
+    const currentUser = await db.prepare('SELECT id, user_id, email, role, first_name, last_name, is_active FROM users WHERE id = ?').get(decoded.id);
     if (!currentUser || !currentUser.is_active) {
       return res.status(401).json({ error: 'Account is unavailable' });
     }

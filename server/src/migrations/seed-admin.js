@@ -20,7 +20,7 @@ async function seedAdmin() {
     throw new Error('Replace example/default administrator values with institution-controlled credentials.');
   }
   // Run migrations first
-  runMigrations();
+  await runMigrations();
 
   const email = process.env.ADMIN_EMAIL.trim().toLowerCase();
   const password = process.env.ADMIN_PASSWORD;
@@ -28,27 +28,28 @@ async function seedAdmin() {
   const lastName = process.env.ADMIN_LAST_NAME.trim();
 
   // Check if admin already exists
-  const existing = db.prepare('SELECT id FROM users WHERE email = ? OR user_id = ?').get(email, process.env.ADMIN_USER_ID);
+  const existing = await db.prepare('SELECT id FROM users WHERE email = ? OR user_id = ?').get(email, process.env.ADMIN_USER_ID);
   if (existing) {
     console.log('Admin user already exists. Skipping.');
-    process.exit(0);
+    return;
   }
 
   const salt = await bcrypt.genSalt(12);
   const passwordHash = await bcrypt.hash(password, salt);
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO users (user_id, email, password_hash, role, first_name, last_name)
     VALUES (?, ?, ?, 'admin', ?, ?)
   `).run(process.env.ADMIN_USER_ID, email, passwordHash, firstName, lastName);
 
   console.log('Admin user created successfully.');
-  console.log(`Email: ${email}`);
-  console.log(`Administrator account provisioned for ${email}.`);
-  process.exit(0);
 }
 
-seedAdmin().catch(err => {
-  console.error('Failed to seed admin:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  seedAdmin().catch((err) => {
+    console.error('Failed to provision administrator:', err.message);
+    process.exitCode = 1;
+  }).finally(() => db.close());
+}
+
+module.exports = { seedAdmin };

@@ -230,7 +230,6 @@ export default function SeatingPage() {
   const [studentHints, setStudentHints] = useState<StudentHint[]>([]);
   const [optionsLoading, setOptionsLoading] = useState<boolean>(false);
   const [coursesLoading, setCoursesLoading] = useState<boolean>(false);
-  const [hallsRestricted, setHallsRestricted] = useState<boolean>(false);
   const [optionsError, setOptionsError] = useState<string | null>(null);
 
   // Filter, search & pagination state
@@ -302,51 +301,15 @@ export default function SeatingPage() {
   const fetchReferenceOptions = useCallback(async () => {
     setOptionsLoading(true);
     setOptionsError(null);
-    setHallsRestricted(false);
-
-    const [examsResult, hallsResult, marksResult] = await Promise.allSettled([
-      api.get<{ examinations: ExaminationOption[] }>('/examinations'),
-      api.get<{ halls: HallOption[] }>('/admin/halls', { params: { is_active: 1 } }),
-      api.get<{
-        marks: Array<{
-          student_id: number;
-          student_name?: string;
-          student_code?: string | null;
-          student_user_id?: string | null;
-        }>;
-      }>('/marks'),
-    ]);
-
-    if (examsResult.status === 'fulfilled') {
-      setExaminations(examsResult.value.data.examinations || []);
-    } else {
-      setOptionsError(
-        extractApiError(examsResult.reason, 'Failed to load examinations.')
-      );
+    try {
+      const response = await api.get<{ examinations: ExaminationOption[] }>('/examinations');
+      setExaminations(response.data.examinations || []);
+    } catch (err) {
+      setOptionsError(extractApiError(err, 'Failed to load examinations.'));
+    } finally {
+      setOptionsLoading(false);
     }
-
-    if (hallsResult.status === 'fulfilled') {
-      mergeHalls(hallsResult.value.data.halls || []);
-    } else {
-      setHallsRestricted(true);
-    }
-
-    if (marksResult.status === 'fulfilled') {
-      const uniqueStudents = new Map<number, StudentHint>();
-      for (const item of marksResult.value.data.marks || []) {
-        if (item.student_id && !uniqueStudents.has(item.student_id)) {
-          uniqueStudents.set(item.student_id, {
-            id: item.student_id,
-            name: item.student_name || `Student #${item.student_id}`,
-            code: item.student_code || item.student_user_id || null,
-          });
-        }
-      }
-      setStudentHints(Array.from(uniqueStudents.values()));
-    }
-
-    setOptionsLoading(false);
-  }, [mergeHalls]);
+  }, []);
 
   const fetchCoursesForExamination = useCallback(
     async (examId: string) => {
@@ -400,6 +363,32 @@ export default function SeatingPage() {
   useEffect(() => {
     setCurrentPage(1);
   }, [activeTab, searchQuery, examFilter]);
+
+  useEffect(() => {
+    setStudentHints([]);
+    if (!formDialogOpen || !formData.examination_id || !formData.course_id) return;
+
+    const controller = new AbortController();
+    api.get<{
+      students: Array<{
+        student_id: number;
+        student_name: string;
+        student_user_id: string;
+        roll_number: string | null;
+      }>;
+    }>(`/seating/roster/${formData.examination_id}/${formData.course_id}`, {
+      signal: controller.signal,
+    }).then(({ data }) => {
+      setStudentHints(data.students.map((student) => ({
+        id: student.student_id,
+        name: student.student_name,
+        code: student.roll_number || student.student_user_id,
+      })));
+    }).catch(() => {
+      // Existing allocations can still be edited using their student IDs.
+    });
+    return () => controller.abort();
+  }, [formDialogOpen, formData.examination_id, formData.course_id]);
 
   const handleViewPlan = useCallback(
     async (planId: number) => {
@@ -1269,11 +1258,9 @@ export default function SeatingPage() {
                     placeholder="Enter hall ID"
                     disabled={submitting}
                   />
-                  {hallsRestricted && (
-                    <p className="text-xs text-gray-500">
-                      Hall directory is admin-restricted; enter a Hall ID or pick an exam course with an assigned hall.
-                    </p>
-                  )}
+                  <p className="text-xs text-gray-500">
+                    Pick an exam course with an assigned hall or enter a Hall ID.
+                  </p>
                 </div>
               )}
             </div>

@@ -43,7 +43,7 @@ import {
   SearchInput,
   StatCard,
 } from '@/components/ui';
-import api from '@/lib/api';
+import api, { maxUploadMiB } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 
 type QuestionPaperStatus = 'submitted' | 'under_review' | 'approved' | 'rejected';
@@ -144,7 +144,7 @@ interface AxiosLikeError {
 }
 
 const ITEMS_PER_PAGE = 10;
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
+const MAX_FILE_SIZE_BYTES = maxUploadMiB * 1024 ** 2;
 const ALLOWED_EXTENSIONS = ['.pdf', '.doc', '.docx'];
 
 const STATUS_BADGE_MAP: Record<
@@ -615,7 +615,7 @@ export default function QuestionPapersPage() {
 
     if (file.size > MAX_FILE_SIZE_BYTES) {
       setUploadFile(null);
-      setUploadError('File size exceeds the 10MB limit.');
+      setUploadError(`File exceeds the ${maxUploadMiB} MiB limit.`);
       return;
     }
 
@@ -1205,7 +1205,7 @@ export default function QuestionPapersPage() {
                   disabled={uploadSubmitting}
                 />
                 <p className="text-xs text-gray-500">
-                  Accepted formats: PDF, DOC, DOCX (maximum 10MB).
+                  Accepted formats: PDF, DOC, DOCX (maximum {maxUploadMiB} MiB).
                 </p>
                 {uploadFile && (
                   <div className="flex items-center gap-2 rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900">

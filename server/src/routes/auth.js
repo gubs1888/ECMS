@@ -12,9 +12,9 @@ const BCRYPT_ROUNDS = 12;
 const authenticate = authenticateToken;
 
 // Public registration form catalog: expose only active department labels.
-router.get('/departments', (req, res) => {
+router.get('/departments', async (req, res) => {
   try {
-    const departments = db.prepare(`
+    const departments = await db.prepare(`
       SELECT id, name, code, is_active
       FROM departments
       WHERE is_active = 1
@@ -46,8 +46,8 @@ function generateToken(user) {
   );
 }
 
-function getUserWithProfile(userId) {
-  const user = db
+async function getUserWithProfile(userId) {
+  const user = await db
     .prepare(
       `SELECT id, user_id, email, role, first_name, last_name, phone, is_active, created_at, updated_at
        FROM users
@@ -62,7 +62,7 @@ function getUserWithProfile(userId) {
   let profile = null;
   if (user.role === 'student') {
     profile =
-      db
+      await db
         .prepare(
           `SELECT sp.*, d.name AS department_name, d.code AS department_code
            FROM student_profiles sp
@@ -72,7 +72,7 @@ function getUserWithProfile(userId) {
         .get(user.id) || null;
   } else if (user.role === 'faculty') {
     profile =
-      db
+      await db
         .prepare(
           `SELECT fp.*, d.name AS department_name, d.code AS department_code
            FROM faculty_profiles fp
@@ -116,8 +116,8 @@ function handleValidationErrors(req, res, next) {
   return next();
 }
 
-function validateDepartmentExists(departmentId) {
-  const dept = db
+async function validateDepartmentExists(departmentId) {
+  const dept = await db
     .prepare('SELECT id, is_active FROM departments WHERE id = ?')
     .get(Number(departmentId));
   if (!dept || !dept.is_active) {
@@ -224,7 +224,7 @@ router.post(
         guardian_phone,
       } = req.body;
 
-      const existingEmail = db
+      const existingEmail = await db
         .prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)')
         .get(email);
       if (existingEmail) {
@@ -234,7 +234,7 @@ router.post(
         });
       }
 
-      const existingStudentId = db
+      const existingStudentId = await db
         .prepare(
           `SELECT id FROM student_profiles WHERE student_id = ?
            UNION
@@ -253,7 +253,7 @@ router.post(
           ? Number(department_id)
           : null;
 
-      if (normalizedDeptId !== null && !validateDepartmentExists(normalizedDeptId)) {
+      if (normalizedDeptId !== null && !await validateDepartmentExists(normalizedDeptId)) {
         return res.status(400).json({
           error: 'Invalid department',
           message: 'Selected department does not exist or is inactive',
@@ -263,17 +263,17 @@ router.post(
       const salt = await bcrypt.genSalt(BCRYPT_ROUNDS);
       const passwordHash = await bcrypt.hash(password, salt);
 
-      const createStudentTransaction = db.transaction(() => {
-        const userResult = db
+      const createStudentTransaction = db.transaction(async () => {
+        const userResult = await db
           .prepare(
             `INSERT INTO users (user_id, email, password_hash, role, first_name, last_name, phone)
-             VALUES (?, ?, ?, 'student', ?, ?, ?)`
+             VALUES (?, ?, ?, 'student', ?, ?, ?) RETURNING id`
           )
           .run(student_id, email, passwordHash, first_name, last_name, phone || null);
 
-        const newUserId = Number(userResult.lastInsertRowid);
+        const newUserId = Number(userResult.insertedId);
 
-        db.prepare(
+        await db.prepare(
           `INSERT INTO student_profiles (
              user_id, student_id, department_id, date_of_birth,
              current_semester, enrollment_year, address, guardian_name, guardian_phone
@@ -298,8 +298,8 @@ router.post(
         return newUserId;
       });
 
-      const createdUserId = createStudentTransaction();
-      const user = getUserWithProfile(createdUserId);
+      const createdUserId = await createStudentTransaction();
+      const user = await getUserWithProfile(createdUserId);
       const token = generateToken(user);
 
       return res.status(201).json({
@@ -308,7 +308,7 @@ router.post(
         user,
       });
     } catch (err) {
-      if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      if (err.code === '23505') {
         return res.status(409).json({
           error: 'Conflict',
           message: 'Email or student ID already exists',
@@ -325,12 +325,20 @@ router.post(
 
 const loginValidation = [
   body('email')
+    .if((_value, { req }) => req.body.faculty_id === undefined)
     .trim()
     .notEmpty()
     .withMessage('Email is required')
     .isEmail()
     .withMessage('Please provide a valid email address')
     .customSanitizer((val) => val.toLowerCase()),
+  body('faculty_id')
+    .optional()
+    .isString()
+    .bail()
+    .trim()
+    .notEmpty()
+    .withMessage('Faculty ID is required'),
   body('password').notEmpty().withMessage('Password is required'),
 ];
 
@@ -344,16 +352,20 @@ router.post(
   handleValidationErrors,
   async (req, res) => {
     try {
-      const { email, password } = req.body;
+      const { email, faculty_id, password } = req.body;
 
-      const userRecord = db
-        .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
-        .get(email);
+      const userRecord = faculty_id === undefined
+        ? await db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)').get(email)
+        : await db.prepare(`
+            SELECT u.* FROM users u
+            JOIN faculty_profiles fp ON fp.user_id = u.id
+            WHERE fp.faculty_id = ? AND u.role = 'faculty'
+          `).get(faculty_id);
 
       if (!userRecord) {
         return res.status(401).json({
           error: 'Authentication failed',
-          message: 'Invalid email or password',
+          message: 'Invalid sign-in details',
         });
       }
 
@@ -368,11 +380,11 @@ router.post(
       if (!isPasswordValid) {
         return res.status(401).json({
           error: 'Authentication failed',
-          message: 'Invalid email or password',
+          message: 'Invalid sign-in details',
         });
       }
 
-      const user = getUserWithProfile(userRecord.id);
+      const user = await getUserWithProfile(userRecord.id);
       const token = generateToken(user);
 
       return res.status(200).json({
@@ -394,9 +406,9 @@ router.post(
  * GET /api/auth/me
  * Get current authenticated user profile
  */
-router.get('/me', authenticate, (req, res) => {
+router.get('/me', authenticate, async (req, res) => {
   try {
-    const user = getUserWithProfile(req.user.id);
+    const user = await getUserWithProfile(req.user.id);
     if (!user) {
       return res.status(404).json({
         error: 'Not found',
@@ -515,9 +527,9 @@ router.put(
   authenticate,
   updateProfileValidation,
   handleValidationErrors,
-  (req, res) => {
+  async (req, res) => {
     try {
-      const existingUser = db
+      const existingUser = await db
         .prepare('SELECT id, role, is_active FROM users WHERE id = ?')
         .get(req.user.id);
 
@@ -539,7 +551,7 @@ router.put(
         Object.prototype.hasOwnProperty.call(req.body, 'department_id') &&
         req.body.department_id !== null &&
         req.body.department_id !== '' &&
-        !validateDepartmentExists(req.body.department_id)
+        !await validateDepartmentExists(req.body.department_id)
       ) {
         return res.status(400).json({
           error: 'Invalid department',
@@ -569,32 +581,32 @@ router.put(
           ? buildUpdateClause(req.body, ['specialization'])
           : { assignments: [], values: [] };
 
-      const updateProfileTransaction = db.transaction(() => {
+      const updateProfileTransaction = db.transaction(async () => {
         if (userUpdate.assignments.length > 0) {
-          userUpdate.assignments.push("updated_at = datetime('now')");
-          db.prepare(
+          userUpdate.assignments.push("updated_at = ecms_timestamp()");
+          await db.prepare(
             `UPDATE users SET ${userUpdate.assignments.join(', ')} WHERE id = ?`
           ).run(...userUpdate.values, existingUser.id);
         }
 
         if (studentUpdate.assignments.length > 0) {
-          studentUpdate.assignments.push("updated_at = datetime('now')");
-          db.prepare(
+          studentUpdate.assignments.push("updated_at = ecms_timestamp()");
+          await db.prepare(
             `UPDATE student_profiles SET ${studentUpdate.assignments.join(', ')} WHERE user_id = ?`
           ).run(...studentUpdate.values, existingUser.id);
         }
 
         if (facultyUpdate.assignments.length > 0) {
-          facultyUpdate.assignments.push("updated_at = datetime('now')");
-          db.prepare(
+          facultyUpdate.assignments.push("updated_at = ecms_timestamp()");
+          await db.prepare(
             `UPDATE faculty_profiles SET ${facultyUpdate.assignments.join(', ')} WHERE user_id = ?`
           ).run(...facultyUpdate.values, existingUser.id);
         }
       });
 
-      updateProfileTransaction();
+      await updateProfileTransaction();
 
-      const updatedUser = getUserWithProfile(existingUser.id);
+      const updatedUser = await getUserWithProfile(existingUser.id);
 
       return res.status(200).json({
         message: 'Profile updated successfully',
@@ -641,7 +653,7 @@ router.put(
         });
       }
 
-      const userRecord = db
+      const userRecord = await db
         .prepare('SELECT id, password_hash, is_active FROM users WHERE id = ?')
         .get(req.user.id);
 
@@ -670,8 +682,8 @@ router.put(
       const salt = await bcrypt.genSalt(BCRYPT_ROUNDS);
       const newPasswordHash = await bcrypt.hash(new_password, salt);
 
-      db.prepare(
-        "UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?"
+      await db.prepare(
+        "UPDATE users SET password_hash = ?, updated_at = ecms_timestamp() WHERE id = ?"
       ).run(newPasswordHash, userRecord.id);
 
       return res.status(200).json({
