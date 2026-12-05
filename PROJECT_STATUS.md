@@ -56,8 +56,7 @@ The sections below record the earlier SQLite implementation and verification his
 - `npm run migrate --prefix server` — passed on the configured database. This is not an isolated DB check and migration/default rows may have been applied.
 - Backend smoke check — public `/api/auth/departments` returned HTTP 200 with an empty list; unauthenticated `/api/admin/departments` returned HTTP 401. The configured database currently has no active departments.
 - `npm run build --prefix client` — passed after adding the no-departments guidance and submit guard.
-- An isolated API check suite ran against a temporary copy of the server and temporary SQLite fixtures. The reduced workbook execution copy records 8 Pass, 8 Blocked and 10 Not Run. Browser UI/printing, question-paper scrutiny, UFM, grade-card generation, payment callbacks and performance were not tested.
-- The original `ECMS_Test_Plan.xlsx` remains all `Not Run`. `ECMS_Test_Plan_Reduced_Results.xlsx` is a results copy of the supplied reduced plan, with only fully exercised cases marked Pass and partial/UI cases marked Blocked.
+- An isolated API check suite ran against a temporary copy of the server and temporary SQLite fixtures. The recorded outcomes were 8 Pass, 8 Blocked and 10 Not Run. Browser UI/printing, question-paper scrutiny, UFM, grade-card generation, payment callbacks and performance were not tested.
 
 ## Coverage
 
@@ -77,12 +76,12 @@ Static estimated eligible SRS coverage is **50.0% (4.5/9 weighted modules)** usi
 ## Files modified/added
 
 - `server/src/routes/auth.js`, `server/src/middleware/auth.js`, `server/src/index.js`, `server/src/routes/registrations.js`, `server/src/migrations/seed-admin.js`, `server/.env.example`, `client/src/pages/admin/RegistrationsPage.tsx`, `client/src/pages/auth/RegisterPage.tsx`
-- `README.md`, `AGENTS.md`, `PROJECT_STATUS.md`, `REQUIREMENT_TRACEABILITY.md`, `ECMS_Test_Plan.xlsx`, `ECMS_Test_Plan_Reduced_Results.xlsx`
+- `README.md`, `AGENTS.md`, `PROJECT_STATUS.md`, `REQUIREMENT_TRACEABILITY.md`
 
 ## Recommended next steps
 
 1. Configure institution values and provision an administrator with explicit secrets.
-2. Add isolated API/security tests, then execute applicable XLSX cases and record actual observations.
+2. Add isolated API/security tests and record actual observations.
 3. Verify schedule/seat conflicts, marks rules, DFD data flows and confidential document retrieval.
 4. Measure NFR targets (latency, PDF generation, availability, backups, browser compatibility and load) in staging.
 5. Review localStorage grade-card metadata behavior and add a fully database-backed grade-card listing.

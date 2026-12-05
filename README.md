@@ -169,16 +169,6 @@ ECMS has signed webhook verification scaffolding, but no payment provider adapte
 
 > **Note:** ECMS never stores card numbers, CVV, or banking credentials.
 
-## Testing Instructions
-
-`ECMS_Test_Plan.xlsx` contains 75 SRS-derived cases. Every case is `Not Run`; execution results have not been fabricated. Use an isolated temporary database and accounts when executing them. The workbook contains test cases covering all 11 functional modules, SRS DFD flows, security, and non-functional requirements.
-
-To execute tests:
-1. Start the backend server
-2. Start the frontend dev server
-3. Follow the test cases in the Excel workbook
-4. Record actual results in the "Actual Result" and "Status" columns
-
 ## Vercel deployment
 
 1. Link the repository **root** to a Vercel Hobby project. The root `vercel.json` builds the React client and serves Express at `/api`.
@@ -234,7 +224,6 @@ ECMS/
 │   │   └── index.js           # Server entry point
 │   ├── .env.example
 │   └── package.json
-├── ECMS_Test_Plan.xlsx        # Test plan workbook (cases currently Not Run)
 ├── REQUIREMENT_TRACEABILITY.md # SRS capability traceability and estimated coverage
 ├── PROJECT_STATUS.md          # Handoff notes and outstanding work
 ├── AGENTS.md                  # Development instructions
